@@ -1,0 +1,34 @@
+
+Microsoft Visual Studio Solution File, Format Version 12.00
+# Visual Studio Version 17
+VisualStudioVersion = 17.0.31903.59
+MinimumVisualStudioVersion = 10.0.40219.1
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "nvsp-loader", "src\loader\nvsp-loader.vcxproj", "{5E1F7C10-0001-4B7A-9C01-000000000001}"
+EndProject
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "nvsp_payload", "payload\nvsp_payload.vcxproj", "{5E1F7C10-0002-4B7A-9C02-000000000002}"
+EndProject
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "host_app", "tests\host_app\host_app.vcxproj", "{5E1F7C10-0003-4B7A-9C03-000000000003}"
+EndProject
+Global
+	GlobalSection(SolutionConfigurationPlatforms) = preSolution
+		Debug|x64 = Debug|x64
+		Release|x64 = Release|x64
+	EndGlobalSection
+	GlobalSection(ProjectConfigurationPlatforms) = postSolution
+		{5E1F7C10-0001-4B7A-9C01-000000000001}.Debug|x64.ActiveCfg = Debug|x64
+		{5E1F7C10-0001-4B7A-9C01-000000000001}.Debug|x64.Build.0 = Debug|x64
+		{5E1F7C10-0001-4B7A-9C01-000000000001}.Release|x64.ActiveCfg = Release|x64
+		{5E1F7C10-0001-4B7A-9C01-000000000001}.Release|x64.Build.0 = Release|x64
+		{5E1F7C10-0002-4B7A-9C02-000000000002}.Debug|x64.ActiveCfg = Debug|x64
+		{5E1F7C10-0002-4B7A-9C02-000000000002}.Debug|x64.Build.0 = Debug|x64
+		{5E1F7C10-0002-4B7A-9C02-000000000002}.Release|x64.ActiveCfg = Release|x64
+		{5E1F7C10-0002-4B7A-9C02-000000000002}.Release|x64.Build.0 = Release|x64
+		{5E1F7C10-0003-4B7A-9C03-000000000003}.Debug|x64.ActiveCfg = Debug|x64
+		{5E1F7C10-0003-4B7A-9C03-000000000003}.Debug|x64.Build.0 = Debug|x64
+		{5E1F7C10-0003-4B7A-9C03-000000000003}.Release|x64.ActiveCfg = Release|x64
+		{5E1F7C10-0003-4B7A-9C03-000000000003}.Release|x64.Build.0 = Release|x64
+	EndGlobalSection
+	GlobalSection(SolutionProperties) = preSolution
+		HideSolutionNode = FALSE
+	EndGlobalSection
+EndGlobal
