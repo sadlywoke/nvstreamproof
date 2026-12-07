@@ -337,7 +337,10 @@ not want to compile anything:
 Tray: double-click toggles, right-click gives Re-sync now / Open config / Exit.
 Config is portable and lives next to the exe; F2 persists `mode` there. The
 internal modules are embedded in the exe as resources, so the client is one file
-too.
+too. The client also keeps a click-through cursor companion on top of the
+pointer: desktop duplication never records the hardware cursor, so the companion
+redraws it for the recording. It follows the system cursor (colour or
+monochrome) whether the target window is focused or not.
 
 Logs (client only, not the library): `%ProgramData%\nvsp\nvsp.log`,
 `caphook.log`, `payload.log`.

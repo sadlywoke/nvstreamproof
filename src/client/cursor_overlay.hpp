@@ -85,21 +85,27 @@ private:
         ICONINFO info{};
         if (!GetIconInfo(cursor, &info)) return false;
 
+        // A cursor either has a colour bitmap or is a monochrome icon whose
+        // mask holds two stacked halves (AND then XOR). The system arrow on
+        // Windows 11 is monochrome, so requiring hbmColor hid the overlay.
         BITMAP color{};
-        if (!info.hbmColor || !GetObject(info.hbmColor, sizeof(color), &color)) {
-            if (info.hbmColor) DeleteObject(info.hbmColor);
-            if (info.hbmMask) DeleteObject(info.hbmMask);
-            return false;
+        BITMAP mask{};
+        int width = 0;
+        int height = 0;
+        if (info.hbmColor && GetObjectW(info.hbmColor, sizeof(color), &color)) {
+            width = color.bmWidth;
+            height = color.bmHeight;
+        } else if (info.hbmMask && GetObjectW(info.hbmMask, sizeof(mask), &mask)) {
+            width = mask.bmWidth;
+            height = mask.bmHeight / 2;
         }
 
-        const int width = color.bmWidth;
-        const int height = color.bmHeight;
         const int hot_x = static_cast<int>(info.xHotspot);
         const int hot_y = static_cast<int>(info.yHotspot);
-        DeleteObject(info.hbmColor);
+        if (info.hbmColor) DeleteObject(info.hbmColor);
         if (info.hbmMask) DeleteObject(info.hbmMask);
 
-        if (width <= 0 || height <= 0 || width > 128 || height > 128) return false;
+        if (width <= 0 || height <= 0 || width > 256 || height > 256) return false;
 
         BITMAPINFO bmi{};
         bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
