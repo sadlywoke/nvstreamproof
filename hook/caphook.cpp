@@ -1,28 +1,26 @@
 // nvsp_caphook.dll - runs inside NVIDIA's capture processes.
 //
 // ShadowPlay refuses to record when Windows reports that a visible window is
-// excluded from capture. Two independent checks produce that refusal:
+// excluded from capture. The hook neutralizes exactly one capture route, the
+// DXGI Desktop Duplication one, and leaves every other route (Windows Graphics
+// Capture included) untouched:
 //
-//   1. USER32!GetWindowDisplayAffinity - NVIDIA's capture stack enumerates
-//      visible windows, sees WDA_EXCLUDEFROMCAPTURE / WDA_MONITOR and reports
-//      "A protected app is preventing desktop capture". The check is not
-//      limited to one module or one process: the overlay UI, the capture
-//      engine and the encoder host each import it. Every import in every
-//      loaded module is patched, and every module loaded later is patched
-//      through the loader notification.
+//   1. Frame source. capcore64 picks the provider for the capture session.
+//      NvFBC (1, driver capture) and WGC (3, Windows Graphics Capture) are
+//      rewritten to DDA (2, DXGI Desktop Duplication), so the session runs on
+//      the DXGI route that this module can adjust.
 //
-//   2. DXGI Desktop Duplication - Windows sets
+//   2. DXGI protected flag. Windows sets
 //      DXGI_OUTDUPL_FRAME_INFO.ProtectedContentMaskedOut on frames that touch
 //      an excluded window. A recorder that treats it as DRM aborts mid-file.
-//      A struct field cannot be patched through an import, so
 //      IDXGIOutputDuplication::AcquireNextFrame is patched in the interface
 //      vtable and the flag is cleared before the engine reads it.
 //
-// Reporting WDA_NONE and clearing ProtectedContentMaskedOut does not change
-// what ends up in the recording: DWM already removed the window from every
-// captured surface. The flags only say "something was masked out"; saying
-// "nothing to worry about" keeps the recorder running and the window stays
-// invisible in the file either way.
+// Nothing here changes what ends up in the recording: DWM already removed the
+// window from every captured surface. The flag only says "something was masked
+// out"; saying "nothing to worry about" keeps the DXGI recorder running and
+// the window stays invisible in the file either way. WGC is not touched, so a
+// WGC capture keeps whatever Windows tells it.
 #include <windows.h>
 #include <objbase.h>
 #include <dxgi.h>
@@ -39,12 +37,6 @@
 #include <cstdio>
 #include <initializer_list>
 
-#ifndef WDA_NONE
-#define WDA_NONE 0x00000000
-#endif
-#ifndef WDA_MONITOR
-#define WDA_MONITOR 0x00000001
-#endif
 #ifndef WDA_EXCLUDEFROMCAPTURE
 #define WDA_EXCLUDEFROMCAPTURE 0x00000011
 #endif
@@ -77,7 +69,6 @@ struct CfgTargetInfo {
 constexpr ULONG_PTR kCfgTargetValid = 0x1;
 constexpr ULONG kDllNotificationLoaded = 1;
 constexpr ULONG kDllNotificationUnloaded = 2;
-constexpr int kMaxPatches = 96;
 
 struct NvspUnicodeString {
     USHORT Length;
@@ -93,7 +84,6 @@ struct NvspDllNotificationData {
     ULONG SizeOfImage;
 };
 
-using GetWindowDisplayAffinityFn = BOOL(WINAPI*)(HWND, DWORD*);
 using SetProcessValidCallTargetsFn = BOOL(WINAPI*)(HANDLE, PVOID, SIZE_T, ULONG,
                                                    CfgTargetInfo*);
 using AcquireNextFrameFn = HRESULT(STDMETHODCALLTYPE*)(void*, UINT,
@@ -106,16 +96,18 @@ using LdrUnregisterFn = NvspStatus(NTAPI*)(PVOID);
 
 SRWLOCK g_lock = SRWLOCK_INIT;
 
-struct AffinityPatch {
+// Only the two resolution imports are patched (inside capture modules); the
+// slots are remembered so unloading restores them exactly.
+constexpr int kMaxPatches = 64;
+
+struct IatPatch {
     void** slot;
     void* original;
 };
 
-AffinityPatch g_patches[kMaxPatches] = {};
+IatPatch g_patches[kMaxPatches] = {};
 int g_patch_count = 0;
 int g_modules_patched = 0;
-
-GetWindowDisplayAffinityFn g_real = nullptr;
 
 uintptr_t* g_dxgi_vtable = nullptr;
 void* g_dxgi_original = nullptr;
@@ -126,9 +118,6 @@ HANDLE g_thread = nullptr;
 PVOID g_ldr_cookie = nullptr;
 LdrUnregisterFn g_ldr_unregister = nullptr;
 
-volatile LONG g_calls = 0;
-volatile LONG g_masked = 0;
-volatile LONG g_logged = 0;
 volatile LONG g_acquire_calls = 0;
 volatile LONG g_acquire_cleared = 0;
 
@@ -148,31 +137,6 @@ void LogLine(const char* text) {
     WriteFile(file, text, static_cast<DWORD>(std::strlen(text)), &written, nullptr);
     CloseHandle(file);
 #endif
-}
-
-void LogCall(HWND window, DWORD reported) {
-    if (InterlockedIncrement(&g_logged) > 32) return;
-
-    char line[192] = {};
-    std::snprintf(line, sizeof(line), "pid=%lu masked hwnd=%p was=0x%lX\n", GetCurrentProcessId(),
-                  static_cast<void*>(window), static_cast<unsigned long>(reported));
-    LogLine(line);
-}
-
-BOOL WINAPI HookGetWindowDisplayAffinity(HWND window, DWORD* affinity) {
-    if (!g_real) return FALSE;
-
-    InterlockedIncrement(&g_calls);
-    const BOOL ok = g_real(window, affinity);
-
-    if (ok && affinity &&
-        (*affinity == WDA_EXCLUDEFROMCAPTURE || *affinity == WDA_MONITOR)) {
-        const DWORD reported = *affinity;
-        *affinity = WDA_NONE;
-        InterlockedIncrement(&g_masked);
-        LogCall(window, reported);
-    }
-    return ok;
 }
 
 HRESULT STDMETHODCALLTYPE HookAcquireNextFrame(void* self, UINT timeout,
@@ -252,8 +216,6 @@ bool MakeCfgValid(void* address) {
     }
     return true;
 }
-
-// --- user32!GetWindowDisplayAffinity, every import in the process -----------
 
 // --- discovery: which capture functions does the engine resolve? --------------
 
@@ -439,12 +401,10 @@ bool PatchModule(HMODULE module) {
     if (!module) return false;
 
     bool patched = false;
-    patched |= PatchIatEntry(module, "user32.dll", "GetWindowDisplayAffinity",
-                             reinterpret_cast<void*>(&HookGetWindowDisplayAffinity));
 
     // Capture-side name resolution is only watched inside the modules that do
-    // the capturing. Patching GetProcAddress everywhere would touch unrelated
-    // code paths in processes we do not own.
+    // the capturing. The engine resolves NvEncodeAPICreateInstance dynamically,
+    // so the table it fills can be observed without patching any header.
     if (IsCaptureModule(module)) {
         patched |= PatchIatEntry(module, "kernel32.dll", "GetProcAddress",
                                  reinterpret_cast<void*>(&HookGetProcAddress));
@@ -508,6 +468,18 @@ bool PatchDxgiDuplication() {
     return true;
 }
 
+void UnpatchAllIat() {
+    for (int i = 0; i < g_patch_count; ++i) {
+        DWORD old = 0;
+        if (VirtualProtect(g_patches[i].slot, sizeof(void*), PAGE_READWRITE, &old)) {
+            *g_patches[i].slot = g_patches[i].original;
+            VirtualProtect(g_patches[i].slot, sizeof(void*), old, &old);
+        }
+    }
+    g_patch_count = 0;
+    g_modules_patched = 0;
+}
+
 void UnpatchDxgiDuplication() {
     if (!g_dxgi_vtable || !g_dxgi_original) return;
 
@@ -521,18 +493,6 @@ void UnpatchDxgiDuplication() {
     }
     g_dxgi_vtable = nullptr;
     g_dxgi_original = nullptr;
-}
-
-void UnpatchAllAffinity() {
-    for (int i = 0; i < g_patch_count; ++i) {
-        DWORD old = 0;
-        if (VirtualProtect(g_patches[i].slot, sizeof(void*), PAGE_READWRITE, &old)) {
-            *g_patches[i].slot = g_patches[i].original;
-            VirtualProtect(g_patches[i].slot, sizeof(void*), old, &old);
-        }
-    }
-    g_patch_count = 0;
-    g_modules_patched = 0;
 }
 
 // --- d3d11: observe the frame upload path ------------------------------------
@@ -1208,16 +1168,16 @@ void UninstallNvencHooks() {
     ForgetNvencHooks();
 }
 
-// --- capture provider: pick a frame source that honours window affinity -----
+// --- capture provider: pin every session to DXGI Desktop Duplication ---------
 //
 // capcore64!CVideoCapture::CreateVideoCaptureInstance(provider, ...) picks the
 // frame source:
 //   1 = NvFBC   driver capture, blinds to WDA_EXCLUDEFROMCAPTURE
 //   2 = DDA     DXGI desktop duplication, blacks excluded windows out
 //   3 = WGC     Windows Graphics Capture, omits excluded windows
-// ShadowPlay asks for NvFBC, which is exactly why the overlay lands in the file
-// while DWM hides it from every Windows capture API. Rewriting the provider to
-// WGC makes the recorder use a source that never sees the window.
+// The capture half only adjusts the DXGI route, so the provider is pinned to
+// DDA (2). NvFBC and WGC requests are rewritten to DDA rather than left to run
+// on a route this module does not touch.
 
 constexpr size_t kCaptureCreateRva = 0x384C0;
 constexpr size_t kCapturePrologueSize = 16;
@@ -1371,13 +1331,6 @@ DWORD WINAPI WatchThread(LPVOID) {
 }
 
 int InstallHooks() {
-    if (!g_real) {
-        HMODULE user32 = GetModuleHandleW(L"user32.dll");
-        g_real = reinterpret_cast<GetWindowDisplayAffinityFn>(
-            GetProcAddress(user32, "GetWindowDisplayAffinity"));
-        if (!g_real) return -1;
-    }
-
     // Resolved before anything gets patched: the GetProcAddress hook must be
     // able to forward or every dynamic import in the capture modules fails.
     if (!g_real_getprocaddress) {
@@ -1391,13 +1344,14 @@ int InstallHooks() {
             GetProcAddress(ntdll, "LdrGetProcedureAddress"));
     }
 
-    MakeCfgValid(reinterpret_cast<void*>(&HookGetWindowDisplayAffinity));
     MakeCfgValid(reinterpret_cast<void*>(&HookAcquireNextFrame));
+    MakeCfgValid(reinterpret_cast<void*>(&HookGetProcAddress));
+    MakeCfgValid(reinterpret_cast<void*>(&HookLdrGetProcedureAddress));
 
     AcquireSRWLockExclusive(&g_lock);
     PatchEveryModule();
     const bool dxgi = PatchDxgiDuplication();
-    const bool patched = g_patch_count > 0 || dxgi;
+    const bool patched = g_modules_patched > 0 || dxgi;
     ReleaseSRWLockExclusive(&g_lock);
 
     InstallNvencHooksFromModule();
@@ -1417,7 +1371,10 @@ int InstallHooks() {
         g_thread = CreateThread(nullptr, 0, WatchThread, nullptr, 0, nullptr);
     }
 
-    return patched ? 1 : 0;
+    // The DXGI vtable may not exist yet (dxgi.dll loads later); the loader
+    // notification and the watch thread patch it as soon as it appears.
+    const bool active = patched || g_capture_installed || g_ldr_cookie || g_thread;
+    return active ? 1 : 0;
 }
 
 void UninstallHooks() {
@@ -1440,7 +1397,7 @@ void UninstallHooks() {
     AcquireSRWLockExclusive(&g_lock);
     UnpatchDxgiDuplication();
     UnpatchD3D11Watch();
-    UnpatchAllAffinity();
+    UnpatchAllIat();
     ReleaseSRWLockExclusive(&g_lock);
 
     UninstallNvencHooks();
@@ -1469,21 +1426,13 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
 extern "C" __declspec(dllexport) int NvspHookStatus() {
     int status = 0;
     if (GetModuleHandleW(L"_nvspcaps64.dll")) status |= 1;
-    if (g_patch_count) status |= 2;
+    if (g_capture_installed) status |= 2;
     if (g_stop) status |= 4;
     if (g_thread) status |= 8;
     if (g_ldr_cookie) status |= 16;
     if (g_dxgi_vtable) status |= 32;
     if (g_dxgi_verified) status |= 64;
     return status;
-}
-
-extern "C" __declspec(dllexport) unsigned long long NvspHookCalls() {
-    return static_cast<unsigned long long>(InterlockedCompareExchange(&g_calls, 0, 0));
-}
-
-extern "C" __declspec(dllexport) unsigned long long NvspHookMasked() {
-    return static_cast<unsigned long long>(InterlockedCompareExchange(&g_masked, 0, 0));
 }
 
 extern "C" __declspec(dllexport) unsigned long long NvspHookAcquireCalls() {
@@ -1494,17 +1443,8 @@ extern "C" __declspec(dllexport) unsigned long long NvspHookAcquireCleared() {
     return static_cast<unsigned long long>(InterlockedCompareExchange(&g_acquire_cleared, 0, 0));
 }
 
-extern "C" __declspec(dllexport) int NvspHookPatches() {
-    return g_patch_count;
-}
-
 extern "C" __declspec(dllexport) unsigned long long NvspHookNvFbcCreates() {
     return static_cast<unsigned long long>(InterlockedCompareExchange(&g_nvfbc_creates, 0, 0));
-}
-
-
-extern "C" __declspec(dllexport) int NvspHookModules() {
-    return g_modules_patched;
 }
 
 extern "C" __declspec(dllexport) int NvspHookInstall() {

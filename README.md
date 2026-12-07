@@ -3,10 +3,10 @@
 **Streamproof capture exclusion for Windows x64. One header, zero runtime files.**
 
 nvsp makes a window invisible to desktop capture while it stays fully visible on
-the physical screen. It works with OBS, Xbox Game Bar, Windows Graphics Capture,
-DXGI Desktop Duplication and NVIDIA's stack (ShadowPlay / Instant Replay /
-Overlay), including the case where NVIDIA refuses to record because a protected
-window is on screen.
+the physical screen. It works with OBS, Xbox Game Bar, DXGI Desktop Duplication
+and NVIDIA's stack (ShadowPlay / Instant Replay / Overlay), including the case
+where NVIDIA refuses to record because a protected window is on screen. The
+NVIDIA hook stays on the DXGI route; Windows Graphics Capture is not touched.
 
 The library is a single file: `include/nvsp.hpp`. The DLL that does the work is
 embedded in the header as base64 and mapped straight from memory, so your build

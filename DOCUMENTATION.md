@@ -32,22 +32,25 @@ window with `WDA_EXCLUDEFROMCAPTURE` (`0x11`). DWM then removes that window from
 every desktop-capture surface. OBS and Game Bar honor this by themselves, no
 extra software needed.
 
-**2. The capturer.** NVIDIA's stack does not simply skip the window: it calls
-`GetWindowDisplayAffinity`, sees a non-zero value, and aborts the whole capture
-with *"a protected app is preventing capture"*. That check runs inside NVIDIA's
-processes (`nvcontainer.exe`, `NVIDIA Overlay.exe`, `nvsphelper64.exe`), which
-run as SYSTEM, so the window cannot fix it from the outside.
+**2. The capturer.** NVIDIA's stack does not simply skip the window: it picks a
+frame source and refuses to start when Windows reports an excluded window. The
+DXGI Desktop Duplication source additionally marks frames with
+`ProtectedContentMaskedOut`, which the recorder treats as DRM. Both run inside
+NVIDIA's processes (`nvcontainer.exe`, `NVIDIA Overlay.exe`,
+`nvsphelper64.exe`), which run as SYSTEM, so the window cannot fix it from the
+outside.
 
 nvsp covers both halves from the same embedded image: the payload half marks
-windows, the capture half makes NVIDIA's check report `WDA_NONE` and clears the
-DXGI "protected content" flag.
+windows, the capture half pins the capture session to DXGI Desktop Duplication
+and clears the "protected content" flag. Windows Graphics Capture is not
+touched.
 
 ```text
   your process                        NVIDIA processes
   ────────────                        ────────────────
   nvsp.hpp                            embedded image
     Start()             map              NvspHookInstall()
-      payload half  ──────────────►      affinity check → WDA_NONE
+      payload half  ──────────────►      provider → DXGI DDA
       capture half  ──────────────►      DXGI protected flag → 0
 ```
 
@@ -112,7 +115,7 @@ struct Config {
 | `target` | Process whose visible top-level windows are excluded. `nullptr` or `L""` means the calling process. Matched against the image name, case-insensitively, every tick — a process started later is picked up. |
 | `pid` | Exact process id. Takes priority over `target`. Use it when you already hold the handle. |
 | `mode` | `0` = `WDA_NONE` (off), `1` = `WDA_MONITOR` (black box in capture, content still protected), `2` = `WDA_EXCLUDEFROMCAPTURE` (fully invisible). Default `2`. |
-| `capture_hook` | Map the embedded image into NVIDIA's capture processes and neutralize their affinity check. Requires administrator rights. Set to `false` when only OBS records. |
+| `capture_hook` | Map the embedded image into NVIDIA's capture processes, pin them to DXGI Desktop Duplication and clear the protected-frame flag. Requires administrator rights. Set to `false` when only OBS records. |
 | `sync_interval_ms` | How often the worker thread re-applies the affinity, injects into newly started targets and re-injects the hook into restarted NVIDIA processes. `2000` is a good default. |
 
 `Start()` is idempotent and thread-safe: calling it twice, or from two threads
@@ -208,9 +211,9 @@ config.capture_hook = false;  // no NVIDIA injection, no admin needed
 nvsp::Start(config);
 ```
 
-OBS, Game Bar and every Windows Graphics Capture app honor
-`WDA_EXCLUDEFROMCAPTURE` on their own. The NVIDIA hook exists only because
-NVIDIA aborts the recording instead of skipping the window.
+OBS, Game Bar and the Windows capture APIs honor `WDA_EXCLUDEFROMCAPTURE` on
+their own. The NVIDIA hook exists only because NVIDIA aborts the recording
+instead of skipping the window.
 
 ### hotkey toggle
 
@@ -260,20 +263,22 @@ you see it, the recording does not.
 ### the capture half
 
 Mapping the embedded image into an NVIDIA capture process and calling
-`NvspHookInstall()` does two things:
+`NvspHookInstall()` keeps the session on the DXGI route and makes that route
+tolerate an excluded window:
 
-1. **Import patch.** Every loaded module that imports
-   `USER32!GetWindowDisplayAffinity` gets its IAT entry redirected to a stub
-   that returns `WDA_NONE`. NVIDIA's check passes and the recording continues.
+1. **Provider pin.** `capcore64!CVideoCapture::CreateVideoCaptureInstance` is
+   wrapped and always receives `2` (DXGI Desktop Duplication). NvFBC and WGC
+   requests are rewritten, so the recorder never runs on a source this module
+   does not adjust.
 2. **DXGI patch.** The `IDXGIOutputDuplication::AcquireNextFrame` vtable slot
    is wrapped so `DXGI_OUTDUPL_FRAME_INFO::ProtectedContentMaskedOut` is
-   cleared. Some paths mark the whole frame protected even after the affinity
-   check passes; this keeps the frame clean.
+   cleared before the engine reads it.
 
-Both patches are verified against the actual instruction bytes before writing;
+The DXGI patch is verified against the actual instruction bytes before writing;
 an unknown DXGI build is left untouched instead of being corrupted. The
-original protection values are saved and restored on `DllMain(DETACH)`, so
-unmapping the image returns the process to its exact previous state.
+original vtable entry is restored on `DllMain(DETACH)`, so unmapping the image
+returns the process to its exact previous state. Windows Graphics Capture is
+left alone: a WGC capture keeps whatever Windows tells it.
 
 ### the worker thread
 
@@ -416,7 +421,7 @@ src\generator\nvsp-embed.vcxproj
 src\client\main.cpp                standalone client (tray, F2, sync)
 src\client\cursor_overlay.hpp      cursor companion for recordings
 
-hook\caphook.cpp                   capture hook (affinity IAT + DXGI patch)
+hook\caphook.cpp                   capture hook (DXGI provider + frame flag)
 payload\streamproof.cpp            window-affinity logic
 payload\dllmain.cpp                payload entry point
 ```

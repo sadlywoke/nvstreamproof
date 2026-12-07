@@ -23,8 +23,8 @@
 //   * marks every visible top-level window of the target (calling process by
 //     default) with WDA_EXCLUDEFROMCAPTURE, so DWM removes it from every
 //     desktop capture surface;
-//   * maps the embedded image into NVIDIA's capture processes, where it makes
-//     GetWindowDisplayAffinity report WDA_NONE and clears
+//   * maps the embedded image into NVIDIA's capture processes, where it pins
+//     the capture session to DXGI Desktop Duplication and clears
 //     ProtectedContentMaskedOut, so ShadowPlay keeps recording instead of
 //     aborting with "a protected app is preventing capture";
 //   * keeps both halves in sync from a background thread: new windows get the
@@ -102,8 +102,9 @@ struct Config {
     int mode = 2;
 
     // Patch NVIDIA's capture processes so ShadowPlay keeps recording while
-    // the window is excluded. Needs administrator rights. Turn it off if you
-    // only record with OBS, which honors the affinity by itself.
+    // the window is excluded. The session is pinned to DXGI Desktop
+    // Duplication; WGC is not touched. Needs administrator rights. Turn it off
+    // if you only record with OBS, which honors the affinity by itself.
     bool capture_hook = true;
 
     // How often the background thread re-applies everything, in milliseconds.
