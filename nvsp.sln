@@ -7,8 +7,6 @@ Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "nvsp_payload", "payload\nvs
 EndProject
 Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "nvsp_caphook", "hook\nvsp_caphook.vcxproj", "{5E1F7C10-0004-4B7A-9C04-000000000004}"
 EndProject
-Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "nvsp_client", "src\client\nvsp_client.vcxproj", "{5E1F7C10-0007-4B7A-9C07-000000000007}"
-EndProject
 Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "nvsp", "src\library\nvsp.vcxproj", "{5E1F7C10-0008-4B7A-9C08-000000000008}"
 EndProject
 Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "nvsp_embed", "src\generator\nvsp-embed.vcxproj", "{5E1F7C10-0009-4B7A-9C09-000000000009}"
@@ -27,10 +25,6 @@ Global
 		{5E1F7C10-0004-4B7A-9C04-000000000004}.Debug|x64.Build.0 = Debug|x64
 		{5E1F7C10-0004-4B7A-9C04-000000000004}.Release|x64.ActiveCfg = Release|x64
 		{5E1F7C10-0004-4B7A-9C04-000000000004}.Release|x64.Build.0 = Release|x64
-		{5E1F7C10-0007-4B7A-9C07-000000000007}.Debug|x64.ActiveCfg = Debug|x64
-		{5E1F7C10-0007-4B7A-9C07-000000000007}.Debug|x64.Build.0 = Debug|x64
-		{5E1F7C10-0007-4B7A-9C07-000000000007}.Release|x64.ActiveCfg = Release|x64
-		{5E1F7C10-0007-4B7A-9C07-000000000007}.Release|x64.Build.0 = Release|x64
 		{5E1F7C10-0008-4B7A-9C08-000000000008}.Debug|x64.ActiveCfg = Debug|x64
 		{5E1F7C10-0008-4B7A-9C08-000000000008}.Debug|x64.Build.0 = Debug|x64
 		{5E1F7C10-0008-4B7A-9C08-000000000008}.Release|x64.ActiveCfg = Release|x64

@@ -1,6 +1,6 @@
 # nvsp documentation
 
-Everything about the library, the standalone client and the build.
+Everything about the library and the build.
 
 ## contents
 
@@ -13,7 +13,6 @@ Everything about the library, the standalone client and the build.
   - [functions](#functions)
 - [examples](#examples)
 - [how it works](#how-it-works)
-- [standalone client](#standalone-client)
 - [build from source](#build-from-source)
 - [regenerating the header](#regenerating-the-header)
 - [repository layout](#repository-layout)
@@ -280,6 +279,18 @@ original vtable entry is restored on `DllMain(DETACH)`, so unmapping the image
 returns the process to its exact previous state. Windows Graphics Capture is
 left alone: a WGC capture keeps whatever Windows tells it.
 
+### the cursor
+
+Desktop Duplication never carries the hardware cursor, so the capture hook
+blends the current pointer bitmap straight into the duplicated frame before the
+encoder reads it. Nothing is drawn on screen: no companion window, no trail, no
+flicker. The pointer stays visible whether the target window is focused or not.
+The persistent DDA surface is restored under the previous cursor before each
+draw, so a moving pointer leaves no copies behind.
+
+Diagnostics from the injected image go to `%ProgramData%\nvsp\caphook.log` and
+`%ProgramData%\nvsp\payload.log`.
+
 ### the worker thread
 
 One thread per process, created by `Start()`. Every `sync_interval_ms` it:
@@ -313,40 +324,6 @@ remote thread.
 
 ---
 
-## standalone client
-
-`dist\nvsp\nvsp.exe` is the same feature as a one-file tool for people who do
-not want to compile anything:
-
-```text
-1. Copy dist\nvsp\ anywhere on the machine that records.
-2. Run nvsp.exe — the manifest asks for administrator rights (it must reach
-   NVIDIA's SYSTEM processes). It has no window, no tray icon and no hotkey.
-3. Edit nvsp.ini next to the exe:
-
-       [nvsp]
-       targets=overlay.exe;another_overlay.exe
-       mode=2
-
-   One name per target, separated by ';', ',' or spaces. An empty list still
-   patches NVIDIA's capture stack, it just has no payload target.
-4. Restart nvsp.exe after editing. It keeps syncing in the background until
-   the process ends (Task Manager) or the machine restarts.
-```
-
-Config is portable and lives next to the exe; `mode` is 0 = off, 1 = black box,
-2 = fully invisible. The internal modules are embedded in the exe as resources,
-so the client is one file too. Cursor: desktop duplication never records the
-hardware cursor, so the capture hook blends the current pointer bitmap straight
-into the duplicated frame before the encoder reads it. Nothing is drawn on
-screen — no companion window, no trail, no flicker — and the pointer stays
-visible whether the target window is focused or not.
-
-Logs (client only, not the library): `%ProgramData%\nvsp\nvsp.log`,
-`caphook.log`, `payload.log`.
-
----
-
 ## build from source
 
 Requirements: Visual Studio 2022 with the "Desktop development with C++"
@@ -367,10 +344,8 @@ Artifacts:
 ```text
 bin\x64\Release\nvsp.dll          the image (build input, not shipped)
 bin\x64\Release\nvsp-embed.exe    the header generator
-bin\x64\Release\nvsp.exe          standalone client
 include\nvsp.hpp                  the library — one file, nothing else
 dist\lib\nvsp.hpp                 the same header, drop folder for releases
-dist\nvsp\nvsp.exe                standalone release
 ```
 
 `build.cmd` compiles the solution, then runs the generator, so the header always
@@ -413,8 +388,6 @@ build.cmd                          build entry point (solution + header)
 
 include\nvsp.hpp                   the single-file library (generated, committed)
 include\nvsp\manual_map.hpp        header-only PE mapper
-include\nvsp\process.hpp           process helpers
-include\nvsp\nvidia.hpp            NVIDIA process names
 
 src\library\header_body.hpp        readable source of the generated header
 src\library\nvsp_lib.cpp           DLL entry point + nvsp exports
@@ -423,17 +396,14 @@ src\library\nvsp.vcxproj           image project → nvsp.dll
 src\generator\main.cpp             header generator (mapper + image → header)
 src\generator\nvsp-embed.vcxproj
 
-src\client\main.cpp                standalone client (headless sync)
-
 hook\caphook.cpp                   capture hook (DXGI provider, frame flag,
                                    cursor compositing)
 payload\streamproof.cpp            window-affinity logic
 payload\dllmain.cpp                payload entry point
 ```
 
-The internal module names `nvsp_caphook.dll` and `nvsp_payload.dll` are kept
-because the standalone client builds from the same sources; the public surface
-is entirely `nvsp`.
+The internal module names `nvsp_caphook.dll` and `nvsp_payload.dll` are build
+inputs for the embedded image; the public surface is entirely `nvsp`.
 
 ---
 

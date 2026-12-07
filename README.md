@@ -28,7 +28,7 @@ That is the whole integration. Compile, and your exe is self-contained.
 
 ## documentation
 
-API, examples, how it works, the standalone client and the build:
+API, examples, how it works and the build:
 
 **[DOCUMENTATION.md](DOCUMENTATION.md)**
 

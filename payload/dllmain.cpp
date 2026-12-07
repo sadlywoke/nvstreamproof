@@ -1,4 +1,4 @@
-// nvsp_payload.dll - the payload image used by the standalone client.
+// nvsp_payload.dll - the payload image mapped into the target process.
 //
 // The payload does not need to know how it was loaded. DllMain applies the
 // configured capture affinity to the host's top-level windows and restores it
