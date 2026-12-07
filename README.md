@@ -488,17 +488,6 @@ is entirely `nvsp`.
 
 ---
 
-## Name
-
-**NVSP** — NVIDIA stream proof. The name is the product: the window is excluded
-from the capture surface, and NVIDIA's capture stack is told the window was
-never protected, so the recording keeps running instead of aborting.
-
-The public surface is entirely `nvsp`: `namespace nvsp`, `nvsp.hpp`,
-`nvsp.exe`, `nvsp.ini`.
-
----
-
 ## License
 
 MIT. See `LICENSE`.
