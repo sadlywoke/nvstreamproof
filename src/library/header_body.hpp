@@ -136,6 +136,7 @@ struct Session {
     uint32_t exception_size = 0;
     bool exception_registered = false;
     bool capture = false;
+    bool active = true;  // false = mapped, standing down, not applying anything
     uint64_t status = 0;
 };
 
@@ -360,6 +361,41 @@ inline void AddSession(const Session& session) {
     state.sessions.push_back(session);
 }
 
+inline void MarkSession(DWORD pid, bool active) {
+    State& state = GetState();
+    Guard guard(state.lock);
+    for (auto& session : state.sessions) {
+        if (session.pid == pid) {
+            session.active = active;
+            return;
+        }
+    }
+}
+
+// Turns one already-mapped session on or off. The image stays where it is, so
+// a toggle costs two exports instead of a full map per process.
+inline bool SetSessionActive(DWORD pid, bool active) {
+    Session session;
+    if (!GetSession(pid, session)) return false;
+    if (session.active == active) return true;
+
+    State& state = GetState();
+    HANDLE process = OpenProcess(OpenAccess(), FALSE, pid);
+    if (!process) return false;
+
+    uint64_t result = 0;
+    const bool ok =
+        session.capture
+            ? mm::CallExport(process, session.base, "NvspHookSetEnabled",
+                             active ? 1 : 0, 0, 0, &result)
+            : mm::CallExport(process, session.base, "NvspApply",
+                             active ? static_cast<uint64_t>(state.mode) : 0, 0, 0, &result);
+    CloseHandle(process);
+
+    if (ok) MarkSession(pid, active);
+    return ok;
+}
+
 inline void PruneSessions() {
     State& state = GetState();
     Guard guard(state.lock);
@@ -507,6 +543,45 @@ inline void EjectAll() {
     for (const Session& session : sessions) Eject(session);
 }
 
+// Toggle-off path. The sessions stay mapped and the processes keep the image;
+// only the patches and the affinity are lifted, so toggling back on is two
+// exports, not a fresh injection into every NVIDIA process.
+inline void StandDownAll() {
+    RestoreWindows();
+
+    std::vector<Session> sessions;
+    {
+        State& state = GetState();
+        Guard guard(state.lock);
+        sessions = state.sessions;
+    }
+
+    for (const Session& session : sessions) {
+        if (session.active) SetSessionActive(session.pid, false);
+    }
+}
+
+// Applies the window half synchronously so a hotkey toggle never waits for the
+// worker to finish a sync pass. The capture half is toggled by the worker.
+inline bool ApplyPayloadNow(bool active) {
+    State& state = GetState();
+
+    if (state.self) {
+        ApplySelf(active ? state.mode : 0);
+        return true;
+    }
+
+    std::vector<DWORD> pids;
+    if (state.target_pid) {
+        pids.push_back(state.target_pid);
+    } else if (!state.target_image.empty()) {
+        pids = FindImage(state.target_image.c_str());
+    }
+
+    for (DWORD pid : pids) SetSessionActive(pid, active);
+    return true;
+}
+
 inline void Sync() {
     State& state = GetState();
     if (!InterlockedCompareExchange(&state.enabled, 0, 0)) return;
@@ -547,7 +622,15 @@ inline void Sync() {
     if (state.capture_hook) {
         for (const wchar_t* image : kCaptureProcesses) {
             for (DWORD pid : FindImage(image)) {
-                if (pid == GetCurrentProcessId() || HasSession(pid)) continue;
+                if (pid == GetCurrentProcessId()) continue;
+
+                Session session;
+                if (GetSession(pid, session)) {
+                    // Mapped while the feature was off: turn it back on in
+                    // place instead of mapping the image a second time.
+                    if (!session.active) SetSessionActive(pid, true);
+                    continue;
+                }
                 Inject(pid, true, 0);
             }
         }
@@ -565,7 +648,7 @@ inline DWORD WINAPI Worker(LPVOID) {
             InterlockedExchange(&state.ejected, 0);
             Sync();
         } else if (!InterlockedCompareExchange(&state.ejected, 1, 0)) {
-            EjectAll();
+            StandDownAll();
         }
 
         WaitForMultipleObjects(2, events, FALSE, state.interval);
@@ -686,7 +769,9 @@ inline bool SetEnabled(bool enabled) {
     State& state = GetState();
     if (!state.running) return false;
 
-    InterlockedExchange(&state.enabled, enabled ? 1 : 0);
+    const bool on = enabled != 0;
+    InterlockedExchange(&state.enabled, on ? 1 : 0);
+    ApplyPayloadNow(on);
     if (state.wake_event) SetEvent(state.wake_event);
     return true;
 }

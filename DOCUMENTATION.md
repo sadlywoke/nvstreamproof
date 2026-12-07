@@ -144,7 +144,7 @@ a debug overlay, not in a tight loop.
 | `Start(const wchar_t* target = nullptr)` | `bool` | Convenience overload: image name, or nothing for self. |
 | `Start(const Config&)` | `bool` | Full control. |
 | `Stop()` | `void` | Restores every touched window, unmaps every injected image, joins the worker, releases the decoded image. Safe to call twice. |
-| `SetEnabled(bool)` | `bool` | Runtime on/off. `false` restores `WDA_NONE` everywhere; `true` re-applies on the next tick. |
+| `SetEnabled(bool)` | `bool` | Runtime on/off, applied synchronously to the window half: the window is restored or excluded before the call returns. The injected sessions stay mapped and are switched in place, so toggling costs one frame, not a re-injection. |
 | `Toggle()` | `bool` | Flips `SetEnabled` and returns the new state. |
 | `IsEnabled()` | `bool` | Current state. |
 | `GetInfo()` | `Info` | Snapshot, see above. |
@@ -289,9 +289,11 @@ One thread per process, created by `Start()`. Every `sync_interval_ms` it:
 - re-injects the hook into restarted NVIDIA processes;
 - prunes dead sessions.
 
-It wakes on a stop event, so `Stop()` does not wait a full interval. When the
-library is toggled off, it ejects every session exactly once instead of
-re-scanning on every tick.
+It wakes on a stop event, so `Stop()` does not wait a full interval. A toggle
+is handled without unmapping anything: `SetEnabled(false)` restores the windows
+on the calling thread and tells every mapped session to stand down in place;
+`SetEnabled(true)` switches them back on. Enabling and disabling therefore cost
+one frame, not a re-injection.
 
 ### the embedded image
 

@@ -1451,6 +1451,14 @@ extern "C" __declspec(dllexport) int NvspHookInstall() {
     return InstallHooks();
 }
 
+// Toggle without unmapping: the library keeps the image resident and flips the
+// hook in place, so on/off costs milliseconds instead of a fresh map.
+extern "C" __declspec(dllexport) int NvspHookSetEnabled(int enabled) {
+    if (enabled) return InstallHooks();
+    UninstallHooks();
+    return 0;
+}
+
 extern "C" __declspec(dllexport) int NvspHookUninstall() {
     UninstallHooks();
     return 0;
