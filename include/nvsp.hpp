@@ -1,5 +1,5 @@
 // ============================================================================
-// NVSP - streamproof overlay support for x64 Windows.
+// nvsp - streamproof overlay support for x64 Windows.
 // ============================================================================
 //
 // The whole feature is one file:

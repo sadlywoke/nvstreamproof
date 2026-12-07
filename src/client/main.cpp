@@ -3,7 +3,8 @@
 // One binary carries everything: the capture hook and the payload. It extracts
 // the hook module, injects it into every NVIDIA capture process, injects the
 // payload into the configured targets and keeps the streamproof state in sync.
-// F2 toggles the whole thing.
+// It runs headless: no window, no tray icon, no hotkey. nvsp.ini next to the
+// exe is read once at startup.
 //
 // Requires elevation: the hook has to reach nvcontainer/nvsphelper64, which run
 // as SYSTEM.
@@ -25,10 +26,6 @@
 
 namespace {
 
-constexpr UINT kTrayMessage = WM_APP + 100;
-constexpr UINT kToggleMessage = WM_APP + 101;
-constexpr UINT kExitMessage = WM_APP + 102;
-constexpr UINT kTrayIconId = 1;
 constexpr int kResourceCaphook = 101;
 constexpr int kResourcePayload = 102;
 constexpr int kMaxTrackedSessions = 256;
@@ -39,13 +36,8 @@ const wchar_t* const kHookTargets[] = {
     L"nvsphelper64.exe",
 };
 
-HWND g_window = nullptr;
-HHOOK g_keyboard = nullptr;
 HANDLE g_worker = nullptr;
 HANDLE g_stop = nullptr;
-HANDLE g_wake = nullptr;
-HINSTANCE g_instance = nullptr;
-NOTIFYICONDATAW g_tray{};
 std::vector<std::wstring> g_targets;
 std::vector<uint8_t> g_caphook_image;
 std::vector<uint8_t> g_payload_image;
@@ -140,36 +132,6 @@ bool IsElevated() {
                     elevation.TokenIsElevated != 0;
     CloseHandle(token);
     return ok;
-}
-
-bool RelaunchElevated() {
-    wchar_t path[MAX_PATH * 2] = {};
-    const DWORD length = GetModuleFileNameW(nullptr, path, static_cast<DWORD>(std::size(path)));
-    if (!length || length >= std::size(path)) return false;
-
-    const std::wstring arguments = GetCommandLineW();
-    const std::wstring quoted = L"\"" + std::wstring(path, length) + L"\"";
-    // GetCommandLineW starts with the image path; keep only the tail.
-    const std::wstring tail = arguments.size() > quoted.size() ? arguments.substr(quoted.size())
-                                                               : std::wstring();
-
-    SHELLEXECUTEINFOW info{};
-    info.cbSize = sizeof(info);
-    info.fMask = SEE_MASK_NOCLOSEPROCESS;
-    info.lpVerb = L"runas";
-    info.lpFile = path;
-    info.lpParameters = tail.empty() ? nullptr : tail.c_str();
-    info.lpDirectory = g_exe_directory;
-    info.nShow = SW_SHOWNORMAL;
-    if (!ShellExecuteExW(&info)) return false;
-    if (info.hProcess) CloseHandle(info.hProcess);
-    return true;
-}
-
-bool HasSuffixNoCase(const std::wstring& text, const wchar_t* suffix) {
-    const size_t length = wcslen(suffix);
-    if (text.size() < length) return false;
-    return _wcsicmp(text.c_str() + text.size() - length, suffix) == 0;
 }
 
 // --- embedded resources ------------------------------------------------------
@@ -391,7 +353,7 @@ void EnsureConfig() {
     // capture stack, it just has no payload target.
     const std::wstring text =
         L"\uFEFF"
-        L"; NVSP - nvsp.ini\n"
+        L"; nvsp - nvsp.ini\n"
         L";\n"
         L"; targets  exe names whose windows must stay out of recordings\n"
         L";          separate with ';' or spaces, e.g. overlay.exe;second.exe\n"
@@ -419,11 +381,6 @@ void LoadConfig() {
     SplitTargets(targets, g_targets);
 }
 
-void SaveMode(int mode) {
-    WritePrivateProfileStringW(L"nvsp", L"mode", mode == 2 ? L"2" : L"0",
-                               g_config_path.c_str());
-}
-
 // --- worker ------------------------------------------------------------------
 
 bool IsOurDll(const std::wstring& dll, const wchar_t* needle) {
@@ -434,8 +391,9 @@ void SyncOnce() {
     PruneSessions();
 
     // OFF: the capture hook must not be installed, otherwise forcing DDA would
-    // keep hiding windows while the user asked for normal recording.
-    if (g_mode != 2) {
+    // keep hiding windows while the user asked for normal recording. Mode 1
+    // (black box) still needs the hook, so only mode 0 turns it off.
+    if (g_mode == 0) {
         for (const wchar_t* name : kHookTargets) {
             for (const auto& entry : nvsp::proc::Find(name)) {
                 SessionInfo info;
@@ -498,137 +456,30 @@ void SyncOnce() {
 }
 
 DWORD WINAPI WorkerMain(LPVOID) {
-    HANDLE events[] = {g_stop, g_wake};
     for (;;) {
         SyncOnce();
-        const DWORD wait = WaitForMultipleObjects(2, events, FALSE, 2000);
-        if (wait == WAIT_OBJECT_0) break;
+        if (WaitForSingleObject(g_stop, 2000) == WAIT_OBJECT_0) break;
     }
     return 0;
 }
 
-// --- tray --------------------------------------------------------------------
-
-void UpdateTrayText() {
-    wcscpy_s(g_tray.szTip, g_mode == 2 ? L"NVSP - streamproof ON (F2)"
-                                       : L"NVSP - streamproof OFF (F2)");
-    Shell_NotifyIconW(NIM_MODIFY, &g_tray);
-}
-
-void Balloon(const wchar_t* text) {
-    g_tray.uFlags |= NIF_INFO;
-    wcscpy_s(g_tray.szInfoTitle, L"NVSP");
-    wcscpy_s(g_tray.szInfo, text);
-    g_tray.dwInfoFlags = NIIF_INFO;
-    Shell_NotifyIconW(NIM_MODIFY, &g_tray);
-    g_tray.uFlags &= ~NIF_INFO;
-}
-
-void Toggle() {
-    const int next = (g_mode == 2) ? 0 : 2;
-    InterlockedExchange(&g_mode, next);
-    SaveMode(next);
-    Log("toggle: mode=%d", next);
-    if (g_wake) SetEvent(g_wake);
-    UpdateTrayText();
-    Balloon(next == 2 ? L"Streamproof ON" : L"Streamproof OFF");
-}
-
-void ShowMenu() {
-    HMENU menu = CreatePopupMenu();
-    if (!menu) return;
-
-    const wchar_t* label = g_mode == 2 ? L"Streamproof: ON" : L"Streamproof: OFF";
-    AppendMenuW(menu, MF_STRING, 1, label);
-    AppendMenuW(menu, MF_STRING, 2, L"Re-sync now");
-    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, 3, L"Open config");
-    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, 4, L"Exit");
-
-    POINT cursor{};
-    GetCursorPos(&cursor);
-    SetForegroundWindow(g_window);
-    const UINT choice = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, cursor.x, cursor.y, 0,
-                                       g_window, nullptr);
-    DestroyMenu(menu);
-
-    switch (choice) {
-    case 1: Toggle(); break;
-    case 2:
-        if (g_wake) SetEvent(g_wake);
-        break;
-    case 3: ShellExecuteW(nullptr, L"open", L"notepad.exe", g_config_path.c_str(), nullptr, SW_SHOW); break;
-    case 4: PostMessageW(g_window, kExitMessage, 0, 0); break;
-    default: break;
-    }
-}
-
-LRESULT CALLBACK LowLevelKeyboard(int code, WPARAM wparam, LPARAM lparam) {
-    static bool f2_down = false;
-    if (code == HC_ACTION) {
-        const auto* info = reinterpret_cast<KBDLLHOOKSTRUCT*>(lparam);
-        if (info && info->vkCode == VK_F2 && !(info->flags & LLKHF_INJECTED)) {
-            if (wparam == WM_KEYUP || wparam == WM_SYSKEYUP) {
-                f2_down = false;
-            } else if ((wparam == WM_KEYDOWN || wparam == WM_SYSKEYDOWN) && !f2_down) {
-                f2_down = true;
-                PostMessageW(g_window, kToggleMessage, 0, 0);
-            }
-        }
-    }
-    // F2 keeps its normal meaning in every application; the hook only reacts.
-    return CallNextHookEx(g_keyboard, code, wparam, lparam);
-}
-
-LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
-    switch (message) {
-    case kToggleMessage:
-        Toggle();
-        return 0;
-    case kExitMessage:
-        DestroyWindow(window);
-        return 0;
-    case WM_CLOSE:
-        DestroyWindow(window);
-        return 0;
-    case WM_DESTROY:
-        PostQuitMessage(0);
-        return 0;
-    default:
-        break;
-    }
-
-    if (message == kTrayMessage) {
-        const UINT event = LOWORD(lparam);
-        if (event == WM_LBUTTONDBLCLK) Toggle();
-        else if (event == WM_RBUTTONUP || event == WM_CONTEXTMENU) ShowMenu();
-        return 0;
-    }
-
-    return DefWindowProcW(window, message, wparam, lparam);
-}
-
 }  // namespace
 
-int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR command_line, int) {
-    g_instance = instance;
+int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR command_line, int) {
     UNREFERENCED_PARAMETER(command_line);
-    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
     g_exe_directory[0] = L'\0';
     wcscpy_s(g_exe_directory, ExeDirectory().c_str());
 
     if (!IsElevated()) {
-        if (RelaunchElevated()) return 0;
-        MessageBoxW(nullptr, L"NVSP needs administrator rights to hook NVIDIA's system processes.",
-                    L"NVSP", MB_OK | MB_ICONERROR);
+        MessageBoxW(nullptr, L"nvsp needs administrator rights to hook NVIDIA's system processes.",
+                    L"nvsp", MB_OK | MB_ICONERROR);
         return 1;
     }
 
     HANDLE mutex = CreateMutexW(nullptr, TRUE, L"Global\\NVSP.Singleton");
     if (!mutex || GetLastError() == ERROR_ALREADY_EXISTS) {
-        MessageBoxW(nullptr, L"NVSP is already running.", L"NVSP", MB_OK | MB_ICONINFORMATION);
+        Log("already running");
         return 0;
     }
 
@@ -642,7 +493,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR command_line, int) {
     g_caphook_id = Materialize(kResourceCaphook, g_caphook_image, L"caphook");
     g_payload_id = Materialize(kResourcePayload, g_payload_image, L"payload");
     if (g_caphook_id.empty() || g_payload_id.empty()) {
-        MessageBoxW(nullptr, L"Embedded modules are missing from this build.", L"NVSP",
+        MessageBoxW(nullptr, L"Embedded modules are missing from this build.", L"nvsp",
                     MB_OK | MB_ICONERROR);
         return 1;
     }
@@ -661,80 +512,25 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR command_line, int) {
     }
 
     const int configured = GetPrivateProfileIntW(L"nvsp", L"mode", 2, g_config_path.c_str());
-    InterlockedExchange(&g_mode, configured == 0 ? 0 : 2);
-
-    WNDCLASSEXW cls{};
-    cls.cbSize = sizeof(cls);
-    cls.lpfnWndProc = WindowProc;
-    cls.hInstance = instance;
-    cls.lpszClassName = L"NvspWindow";
-    RegisterClassExW(&cls);
-
-    g_window = CreateWindowExW(0, L"NvspWindow", L"NVSP", 0, 0, 0, 0, 0, HWND_MESSAGE,
-                               nullptr, instance, nullptr);
-    if (!g_window) return 1;
-
-    g_tray.cbSize = sizeof(g_tray);
-    g_tray.hWnd = g_window;
-    g_tray.uID = kTrayIconId;
-    g_tray.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
-    g_tray.uCallbackMessage = kTrayMessage;
-    g_tray.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
-    wcscpy_s(g_tray.szTip, g_mode == 2 ? L"NVSP - streamproof ON (F2)"
-                                       : L"NVSP - streamproof OFF (F2)");
-    Shell_NotifyIconW(NIM_ADD, &g_tray);
-
-    g_keyboard = SetWindowsHookExW(WH_KEYBOARD_LL, LowLevelKeyboard, instance, 0);
-    if (g_keyboard) {
-        Log("keyboard hook ok");
-    } else {
-        Log("keyboard hook failed %lu", GetLastError());
-    }
+    InterlockedExchange(&g_mode, (configured == 0 || configured == 1) ? configured : 2);
 
     g_stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    g_wake = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     g_worker = CreateThread(nullptr, 0, WorkerMain, nullptr, 0, nullptr);
 
-    Log("started pid=%lu window=%p hooks=%ls payload=%ls targets=%zu mode=%ld", GetCurrentProcessId(),
-        static_cast<void*>(g_window), g_caphook_id.c_str(), g_payload_id.c_str(), g_targets.size(),
-        g_mode);
+    Log("started pid=%lu hooks=%ls payload=%ls targets=%zu mode=%ld", GetCurrentProcessId(),
+        g_caphook_id.c_str(), g_payload_id.c_str(), g_targets.size(), g_mode);
 
-    MSG message{};
-    while (GetMessageW(&message, nullptr, 0, 0) > 0) {
-        TranslateMessage(&message);
-        DispatchMessageW(&message);
-    }
+    // Nothing to toggle and nothing to close: the worker owns the process for
+    // as long as it runs. Ending nvsp.exe from Task Manager or a reboot stops
+    // it; the next run replaces whatever is still mapped in NVIDIA's processes.
+    WaitForSingleObject(g_stop, INFINITE);
 
-    // Shutdown: restore windows first, then unhook, then drop the tray icon.
-    if (g_stop) SetEvent(g_stop);
     if (g_worker) {
         WaitForSingleObject(g_worker, 5000);
         CloseHandle(g_worker);
         g_worker = nullptr;
     }
-
-    for (DWORD pid : SessionPids()) {
-        SessionInfo info;
-        if (!ReadSession(pid, info)) {
-            DeleteSession(pid);
-            continue;
-        }
-        if (IsOurDll(info.dll, L"payload")) EjectFrom(pid);
-    }
-    for (DWORD pid : SessionPids()) {
-        SessionInfo info;
-        if (!ReadSession(pid, info)) {
-            DeleteSession(pid);
-            continue;
-        }
-        if (IsOurDll(info.dll, L"caphook")) EjectFrom(pid);
-    }
-
-    if (g_keyboard) UnhookWindowsHookEx(g_keyboard);
-    g_tray.uFlags = 0;
-    Shell_NotifyIconW(NIM_DELETE, &g_tray);
     if (g_stop) CloseHandle(g_stop);
-    if (g_wake) CloseHandle(g_wake);
     if (mutex) CloseHandle(mutex);
     return 0;
 }

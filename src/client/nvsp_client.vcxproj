@@ -90,6 +90,6 @@
     </PropertyGroup>
     <MakeDir Directories="$(DistDirectory)" />
     <Copy SourceFiles="$(TargetPath)" DestinationFolder="$(DistDirectory)" />
-    <Message Importance="high" Text="NVSP single-file release -> $(DistDirectory)nvsp.exe" />
+    <Message Importance="high" Text="nvsp single-file release -> $(DistDirectory)nvsp.exe" />
   </Target>
 </Project>

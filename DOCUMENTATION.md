@@ -320,8 +320,8 @@ not want to compile anything:
 
 ```text
 1. Copy dist\nvsp\ anywhere on the machine that records.
-2. Run nvsp.exe — it relaunches itself elevated (it must reach NVIDIA's SYSTEM
-   processes).
+2. Run nvsp.exe — the manifest asks for administrator rights (it must reach
+   NVIDIA's SYSTEM processes). It has no window, no tray icon and no hotkey.
 3. Edit nvsp.ini next to the exe:
 
        [nvsp]
@@ -330,18 +330,17 @@ not want to compile anything:
 
    One name per target, separated by ';', ',' or spaces. An empty list still
    patches NVIDIA's capture stack, it just has no payload target.
-4. Press F2 to toggle. ON = windows excluded and NVIDIA patched. OFF =
-   everything restored. The tray tooltip shows the state.
+4. Restart nvsp.exe after editing. It keeps syncing in the background until
+   the process ends (Task Manager) or the machine restarts.
 ```
 
-Tray: double-click toggles, right-click gives Re-sync now / Open config / Exit.
-Config is portable and lives next to the exe; F2 persists `mode` there. The
-internal modules are embedded in the exe as resources, so the client is one file
-too. Cursor: desktop duplication never records the hardware cursor, so the
-capture hook blends the current pointer bitmap straight into the duplicated
-frame before the encoder reads it. Nothing is drawn on screen — no companion
-window, no trail, no flicker — and the pointer stays visible whether the target
-window is focused or not.
+Config is portable and lives next to the exe; `mode` is 0 = off, 1 = black box,
+2 = fully invisible. The internal modules are embedded in the exe as resources,
+so the client is one file too. Cursor: desktop duplication never records the
+hardware cursor, so the capture hook blends the current pointer bitmap straight
+into the duplicated frame before the encoder reads it. Nothing is drawn on
+screen — no companion window, no trail, no flicker — and the pointer stays
+visible whether the target window is focused or not.
 
 Logs (client only, not the library): `%ProgramData%\nvsp\nvsp.log`,
 `caphook.log`, `payload.log`.
@@ -424,7 +423,7 @@ src\library\nvsp.vcxproj           image project → nvsp.dll
 src\generator\main.cpp             header generator (mapper + image → header)
 src\generator\nvsp-embed.vcxproj
 
-src\client\main.cpp                standalone client (tray, F2, sync)
+src\client\main.cpp                standalone client (headless sync)
 
 hook\caphook.cpp                   capture hook (DXGI provider, frame flag,
                                    cursor compositing)
