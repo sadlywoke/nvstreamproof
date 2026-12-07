@@ -1,8 +1,8 @@
-// nvsp_payload.dll - payload mapped by nvsp-loader.
+// nvsp_payload.dll - the payload image used by the standalone client.
 //
 // The payload does not need to know how it was loaded. DllMain applies the
 // configured capture affinity to the host's top-level windows and restores it
-// on detach. Exports exist so the loader can drive it remotely.
+// on detach. Exports exist so the mapper can drive it remotely.
 #include <windows.h>
 
 #include "streamproof.hpp"

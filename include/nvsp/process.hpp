@@ -1,4 +1,4 @@
-// Small process helpers used by the loader and by any host that wants to
+// Small process helpers used by the client and by any host that wants to
 // reuse the manual mapper.
 #pragma once
 

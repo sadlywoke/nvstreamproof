@@ -6,5 +6,6 @@
        sources produce the same image on every rebuild. -->
   <PropertyGroup Condition="'$(Configuration)'=='Release'">
     <WholeProgramOptimization>false</WholeProgramOptimization>
+    <LinkTimeCodeGeneration>Default</LinkTimeCodeGeneration>
   </PropertyGroup>
 </Project>
