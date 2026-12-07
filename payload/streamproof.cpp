@@ -44,6 +44,10 @@ void EnsureDirectory() {
 }
 
 void Log(const wchar_t* format, ...) {
+#ifdef NVSP_SILENT
+    (void)format;
+    return;
+#else
     EnsureDirectory();
 
     wchar_t line[1024] = {};
@@ -76,6 +80,7 @@ void Log(const wchar_t* format, ...) {
     DWORD written = 0;
     WriteFile(file, utf8.data(), static_cast<DWORD>(utf8.size()), &written, nullptr);
     CloseHandle(file);
+#endif
 }
 
 const char* ModeName(int mode) {

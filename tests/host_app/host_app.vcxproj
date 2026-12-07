@@ -45,11 +45,14 @@
     <Import Project="$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props" Condition="exists('$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props')" Label="LocalAppDataPlatform" />
   </ImportGroup>
 
-  <Import Project="$(SolutionDir)nvsp.props" />
-
   <PropertyGroup Label="UserMacros" />
 
   <ItemDefinitionGroup>
+    <ClCompile>
+      <!-- The test host mirrors the CFG posture of nvcontainer so the caphook
+           trampolines are exercised against a real indirect-call guard. -->
+      <ControlFlowGuard>Guard</ControlFlowGuard>
+    </ClCompile>
     <Link>
       <SubSystem>Console</SubSystem>
     </Link>

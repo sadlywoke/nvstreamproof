@@ -225,50 +225,38 @@ int CommandList() {
     return 0;
 }
 
-int CommandInject(int argc, wchar_t** argv) {
-    nvsp::proc::EnableDebugPrivilege();
+std::vector<DWORD> ResolveTargets(int argc, wchar_t** argv, bool all) {
+    std::vector<DWORD> pids;
 
-    DWORD pid = 0;
     const std::wstring pid_argument = ArgumentValue(argc, argv, L"--pid");
-    const std::wstring name_argument = ArgumentValue(argc, argv, L"--name");
-
     if (!pid_argument.empty()) {
-        pid = static_cast<DWORD>(wcstoul(pid_argument.c_str(), nullptr, 10));
-    } else if (!name_argument.empty()) {
-        const auto matches = nvsp::proc::Find(name_argument.c_str());
-        if (matches.empty()) {
-            Print("error: no process named '%s'\n", WideToNarrow(name_argument).c_str());
-            return 1;
-        }
-        pid = matches.front().pid;
-    } else {
-        Print("usage: nvsp-loader inject (--pid N | --name EXE) [--dll PATH]\n");
-        return 1;
+        const DWORD pid = static_cast<DWORD>(wcstoul(pid_argument.c_str(), nullptr, 10));
+        if (pid) pids.push_back(pid);
+        return pids;
     }
 
-    if (!pid) {
-        Print("error: invalid pid\n");
-        return 1;
+    const std::wstring name_argument = ArgumentValue(argc, argv, L"--name");
+    if (name_argument.empty()) return pids;
+
+    for (const auto& entry : nvsp::proc::Find(name_argument.c_str())) {
+        pids.push_back(entry.pid);
+        if (!all) break;
     }
 
-    std::wstring dll = ArgumentValue(argc, argv, L"--dll");
-    if (dll.empty()) dll = ExeDirectory() + L"\\nvsp_payload.dll";
+    return pids;
+}
 
-    if (GetFileAttributesW(dll.c_str()) == INVALID_FILE_ATTRIBUTES) {
-        Print("error: payload not found: %s\n", WideToNarrow(dll).c_str());
-        return 1;
-    }
-
+bool InjectInto(DWORD pid, const std::wstring& dll) {
     HANDLE process = nvsp::proc::Open(pid);
     if (!process) {
         Print("error: OpenProcess(%lu) failed: %s\n", pid, ErrorText(GetLastError()).c_str());
-        return 1;
+        return false;
     }
 
     if (nvsp::proc::IsWow64(process)) {
-        Print("error: target is a 32-bit process\n");
+        Print("error: target %lu is a 32-bit process\n", pid);
         CloseHandle(process);
-        return 1;
+        return false;
     }
 
     const std::wstring image = nvsp::proc::ImagePath(process);
@@ -282,13 +270,41 @@ int CommandInject(int argc, wchar_t** argv) {
         Print("module  0x%llX entry=0x%X\n",
               static_cast<unsigned long long>(status.module.base), status.module.entry_rva);
         SaveSession(pid, status.module, dll);
-        Print("result  ok\n");
+        Print("result  ok\n\n");
     } else {
-        Print("result  failed: %s\n", ErrorText(status.error).c_str());
+        Print("result  failed: %s\n\n", ErrorText(status.error).c_str());
     }
 
     CloseHandle(process);
-    return status.ok ? 0 : 1;
+    return status.ok;
+}
+
+int CommandInject(int argc, wchar_t** argv) {
+    nvsp::proc::EnableDebugPrivilege();
+
+    std::wstring dll = ArgumentValue(argc, argv, L"--dll");
+    if (dll.empty()) dll = ExeDirectory() + L"\\nvsp_payload.dll";
+
+    if (GetFileAttributesW(dll.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        Print("error: payload not found: %s\n", WideToNarrow(dll).c_str());
+        return 1;
+    }
+
+    const bool all = HasFlag(argc, argv, L"--all");
+    const auto targets = ResolveTargets(argc, argv, all);
+    if (targets.empty()) {
+        Print("usage: nvsp-loader inject (--pid N | --name EXE) [--all] [--dll PATH]\n");
+        return 1;
+    }
+
+    int failures = 0;
+    for (DWORD pid : targets) {
+        if (!InjectInto(pid, dll)) ++failures;
+    }
+
+    Print("injected %d/%d process(es)\n", static_cast<int>(targets.size()) - failures,
+          static_cast<int>(targets.size()));
+    return failures ? 1 : 0;
 }
 
 int CommandCall(int argc, wchar_t** argv) {
@@ -332,27 +348,16 @@ int CommandCall(int argc, wchar_t** argv) {
     return ok ? 0 : 1;
 }
 
-int CommandEject(int argc, wchar_t** argv) {
-    nvsp::proc::EnableDebugPrivilege();
-
-    const std::wstring pid_argument = ArgumentValue(argc, argv, L"--pid");
-    if (pid_argument.empty()) {
-        Print("usage: nvsp-loader eject --pid N\n");
-        return 1;
-    }
-
-    const DWORD pid = static_cast<DWORD>(wcstoul(pid_argument.c_str(), nullptr, 10));
-
+bool EjectFrom(DWORD pid) {
     nvsp::mm::Module module;
     if (!LoadSession(pid, module)) {
-        Print("error: no session for pid %lu\n", pid);
-        return 1;
+        Print("skip    %lu: no session\n", pid);
+        return true;
     }
-
     HANDLE process = nvsp::proc::Open(pid);
     if (!process) {
         Print("error: OpenProcess(%lu) failed: %s\n", pid, ErrorText(GetLastError()).c_str());
-        return 1;
+        return false;
     }
 
     const bool ok = nvsp::mm::Unmap(process, module);
@@ -360,32 +365,172 @@ int CommandEject(int argc, wchar_t** argv) {
 
     if (ok) {
         DeleteFileW(SessionPath(pid).c_str());
-        Print("eject   ok\n");
-        return 0;
+        Print("eject   %lu ok\n", pid);
+        return true;
     }
 
-    Print("eject   failed: %s\n", ErrorText(GetLastError()).c_str());
-    return 1;
+    Print("eject   %lu failed: %s\n", pid, ErrorText(GetLastError()).c_str());
+    return false;
 }
 
-int CommandCheck(int argc, wchar_t** argv) {
-    const std::wstring pid_argument = ArgumentValue(argc, argv, L"--pid");
-    if (pid_argument.empty()) {
-        Print("usage: nvsp-loader check --pid N\n");
+int CommandEject(int argc, wchar_t** argv) {
+    nvsp::proc::EnableDebugPrivilege();
+
+    const auto targets = ResolveTargets(argc, argv, HasFlag(argc, argv, L"--all"));
+    if (targets.empty()) {
+        Print("usage: nvsp-loader eject (--pid N | --name EXE) [--all]\n");
         return 1;
     }
 
-    const DWORD pid = static_cast<DWORD>(wcstoul(pid_argument.c_str(), nullptr, 10));
-    const auto rows = WindowsOf(pid);
+    int failures = 0;
+    for (DWORD pid : targets) {
+        if (!EjectFrom(pid)) ++failures;
+    }
+    return failures ? 1 : 0;
+}
 
+void ReportHookStatus(DWORD pid) {
+    nvsp::mm::Module module;
+    if (!LoadSession(pid, module)) return;
+
+    HANDLE process = nvsp::proc::Open(pid);
+    if (!process) return;
+
+    uint64_t status = 0;
+    uint64_t calls = 0;
+    uint64_t masked = 0;
+    uint64_t acquire_calls = 0;
+    uint64_t acquire_cleared = 0;
+    uint64_t patches = 0;
+    uint64_t modules = 0;
+
+    if (nvsp::mm::CallExport(process, module.base, "NvspHookStatus", 0, 0, 0, &status)) {
+        nvsp::mm::CallExport(process, module.base, "NvspHookCalls", 0, 0, 0, &calls);
+        nvsp::mm::CallExport(process, module.base, "NvspHookMasked", 0, 0, 0, &masked);
+        nvsp::mm::CallExport(process, module.base, "NvspHookAcquireCalls", 0, 0, 0,
+                             &acquire_calls);
+        nvsp::mm::CallExport(process, module.base, "NvspHookAcquireCleared", 0, 0, 0,
+                             &acquire_cleared);
+
+        nvsp::mm::CallExport(process, module.base, "NvspHookPatches", 0, 0, 0, &patches);
+        nvsp::mm::CallExport(process, module.base, "NvspHookModules", 0, 0, 0, &modules);
+
+        const char* module_state = (status & 1) ? " module" : "";
+        const char* iat_state = (status & 2) ? " iat" : " iat-off";
+        const char* ldr_state = (status & 16) ? " ldr" : "";
+        const char* dxgi_state = (status & 32) ? " dxgi" : " dxgi-off";
+
+        Print("hook    pid %lu status=0x%llX%s%s%s%s aff=%llu/%llu iat=%llu/%llu dxgi=%llu/%llu\n",
+              pid, static_cast<unsigned long long>(status), module_state, iat_state, dxgi_state,
+              ldr_state,
+              static_cast<unsigned long long>(masked),
+              static_cast<unsigned long long>(calls),
+              static_cast<unsigned long long>(patches),
+              static_cast<unsigned long long>(modules),
+              static_cast<unsigned long long>(acquire_cleared),
+              static_cast<unsigned long long>(acquire_calls));
+    }
+
+    CloseHandle(process);
+}
+
+const wchar_t* const kHookTargets[] = {
+    L"nvcontainer.exe",
+    L"NVIDIA Overlay.exe",
+    L"nvsphelper64.exe",
+};
+
+int CommandCaphook(int argc, wchar_t** argv) {
+    nvsp::proc::EnableDebugPrivilege();
+
+    std::wstring dll = ArgumentValue(argc, argv, L"--dll");
+    if (dll.empty()) dll = ExeDirectory() + L"\\nvsp_caphook.dll";
+
+    if (GetFileAttributesW(dll.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        Print("error: hook not found: %s\n", WideToNarrow(dll).c_str());
+        return 1;
+    }
+
+    int injected = 0;
+    int failed = 0;
+    int skipped = 0;
+
+    for (const wchar_t* name : kHookTargets) {
+        for (const auto& entry : nvsp::proc::Find(name)) {
+            nvsp::mm::Module existing;
+            if (LoadSession(entry.pid, existing)) {
+                Print("skip    %lu %s (already hooked)\n", entry.pid,
+                      WideToNarrow(entry.name).c_str());
+                ++skipped;
+                continue;
+            }
+            if (InjectInto(entry.pid, dll)) {
+                ++injected;
+                ReportHookStatus(entry.pid);
+            } else {
+                ++failed;
+            }
+        }
+    }
+
+    Print("caphook %d injected, %d skipped, %d failed\n", injected, skipped, failed);
+    return injected ? 0 : 1;
+}
+
+int CommandUncaphook() {
+    nvsp::proc::EnableDebugPrivilege();
+
+    int checked = 0;
+    for (const wchar_t* name : kHookTargets) {
+        for (const auto& entry : nvsp::proc::Find(name)) {
+            nvsp::mm::Module module;
+            if (!LoadSession(entry.pid, module)) continue;
+            ++checked;
+            EjectFrom(entry.pid);
+        }
+    }
+
+    Print("uncaphook %d hooked process(es) checked\n", checked);
+    return 0;
+}
+
+int CommandHookStats() {
+    nvsp::proc::EnableDebugPrivilege();
+
+    int seen = 0;
+    for (const wchar_t* name : kHookTargets) {
+        for (const auto& entry : nvsp::proc::Find(name)) {
+            nvsp::mm::Module module;
+            if (!LoadSession(entry.pid, module)) continue;
+            ++seen;
+            ReportHookStatus(entry.pid);
+        }
+    }
+
+    if (!seen) Print("hookstats: no hooked capture process\n");
+    return 0;
+}
+
+void CheckPid(DWORD pid) {
+    const auto rows = WindowsOf(pid);
+    Print("pid %lu\n", pid);
     Print("hwnd        affinity               class / title\n");
     for (const auto& row : rows) {
         const DWORD affinity = AffinityOf(row.window);
         Print("%-11p %-22s %s | %s\n", static_cast<void*>(row.window), AffinityName(affinity),
               WideToNarrow(row.class_name).c_str(), WideToNarrow(row.title).c_str());
     }
+    Print("\n%d window(s)\n\n", static_cast<int>(rows.size()));
+}
 
-    Print("\n%d window(s)\n", static_cast<int>(rows.size()));
+int CommandCheck(int argc, wchar_t** argv) {
+    const auto targets = ResolveTargets(argc, argv, true);
+    if (targets.empty()) {
+        Print("usage: nvsp-loader check (--pid N | --name EXE)\n");
+        return 1;
+    }
+
+    for (DWORD pid : targets) CheckPid(pid);
     return 0;
 }
 
@@ -495,10 +640,13 @@ void PrintUsage() {
     Print("nvsp-loader - manual-map loader for nvsp_payload.dll\n\n");
     Print("  list                                  list processes (NVIDIA marked)\n");
     Print("  inject --pid N --dll PATH             map a payload into a process\n");
-    Print("  inject --name EXE --dll PATH          same, by image name\n");
+    Print("  inject --name EXE [--all] --dll PATH  same, by image name\n");
     Print("  call --pid N --export NAME [--arg N]  call an export of the mapped payload\n");
-    Print("  eject --pid N                         call DllMain(DETACH) and free\n");
-    Print("  check --pid N                         show window capture affinity\n");
+    Print("  eject (--pid N | --name EXE) [--all]  call DllMain(DETACH) and free\n");
+    Print("  check (--pid N | --name EXE)          show window capture affinity\n");
+    Print("  caphook                               patch NVIDIA's affinity check in its capture processes\n");
+    Print("  uncaphook                             remove the caphook patch\n");
+    Print("  hookstats                             show hook status and GetWindowDisplayAffinity call counts\n");
     Print("  demo                                  end-to-end test with host_app.exe\n");
 }
 
@@ -517,6 +665,9 @@ int Run(int argc, wchar_t** argv) {
     if (_wcsicmp(command.c_str(), L"call") == 0) return CommandCall(argc, argv);
     if (_wcsicmp(command.c_str(), L"eject") == 0) return CommandEject(argc, argv);
     if (_wcsicmp(command.c_str(), L"check") == 0) return CommandCheck(argc, argv);
+    if (_wcsicmp(command.c_str(), L"caphook") == 0) return CommandCaphook(argc, argv);
+    if (_wcsicmp(command.c_str(), L"uncaphook") == 0) return CommandUncaphook();
+    if (_wcsicmp(command.c_str(), L"hookstats") == 0) return CommandHookStats();
     if (_wcsicmp(command.c_str(), L"demo") == 0) return CommandDemo();
     if (_wcsicmp(command.c_str(), L"help") == 0 || _wcsicmp(command.c_str(), L"--help") == 0) {
         PrintUsage();

@@ -89,5 +89,26 @@ inline std::wstring ImagePath(HANDLE process) {
     return std::wstring(buffer, size);
 }
 
+inline bool HasModule(DWORD pid, const wchar_t* name) {
+    if (!name || !*name) return false;
+
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
+    if (snapshot == INVALID_HANDLE_VALUE) return false;
+
+    MODULEENTRY32W entry{};
+    entry.dwSize = sizeof(entry);
+
+    bool found = false;
+    for (BOOL ok = Module32FirstW(snapshot, &entry); ok; ok = Module32NextW(snapshot, &entry)) {
+        if (_wcsicmp(entry.szModule, name) == 0) {
+            found = true;
+            break;
+        }
+    }
+
+    CloseHandle(snapshot);
+    return found;
+}
+
 }  // namespace proc
 }  // namespace nvsp

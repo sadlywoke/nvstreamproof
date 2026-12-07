@@ -1,0 +1,7 @@
+#pragma code_page(65001)
+
+// The two payload modules live inside nvsp.exe so shipping is one file.
+// Paths are relative to this .rc; they resolve to the Release output because
+// that is the only configuration the client is distributed in.
+101 RCDATA "..\\..\\bin\\x64\\Release\\nvsp_caphook.dll"
+102 RCDATA "..\\..\\bin\\x64\\Release\\nvsp_payload.dll"

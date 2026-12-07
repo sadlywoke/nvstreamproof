@@ -1,8 +1,27 @@
+# Build output
 bin/
 obj/
+dist/
+
+# Visual Studio
 .vs/
 *.user
 *.suo
 *.VC.db
 *.VC.opendb
+
+# Compiler / linker
+*.obj
+*.pdb
+*.ilk
+*.tlog
+*.iobj
+*.ipdb
+*.lastbuildstate
+*.exp
+*.lib
+*.res
+*.tmp
+
+# Runtime logs
 *.log
