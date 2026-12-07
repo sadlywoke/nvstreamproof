@@ -1,9 +1,9 @@
-// nvsp.exe - the single-file NVSP client.
+// nvsp.exe - the single-file nvsp client.
 //
-// One binary carries everything: the capture hook, the payload and the cursor
-// companion. It extracts the two DLLs next to its own data, injects the hook
-// into every NVIDIA capture process, injects the payload into the configured
-// targets and keeps the streamproof state in sync. F2 toggles the whole thing.
+// One binary carries everything: the capture hook and the payload. It extracts
+// the hook module, injects it into every NVIDIA capture process, injects the
+// payload into the configured targets and keeps the streamproof state in sync.
+// F2 toggles the whole thing.
 //
 // Requires elevation: the hook has to reach nvcontainer/nvsphelper64, which run
 // as SYSTEM.
@@ -13,8 +13,6 @@
 
 #include <nvsp/manual_map.hpp>
 #include <nvsp/process.hpp>
-
-#include "cursor_overlay.hpp"
 
 #include <cstdarg>
 #include <cstdint>
@@ -697,9 +695,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR command_line, int) {
     g_wake = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     g_worker = CreateThread(nullptr, 0, WorkerMain, nullptr, 0, nullptr);
 
-    nvsp::CursorOverlay cursor;
-    cursor.Start(instance);
-
     Log("started pid=%lu window=%p hooks=%ls payload=%ls targets=%zu mode=%ld", GetCurrentProcessId(),
         static_cast<void*>(g_window), g_caphook_id.c_str(), g_payload_id.c_str(), g_targets.size(),
         g_mode);
@@ -711,7 +706,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR command_line, int) {
     }
 
     // Shutdown: restore windows first, then unhook, then drop the tray icon.
-    cursor.Stop();
     if (g_stop) SetEvent(g_stop);
     if (g_worker) {
         WaitForSingleObject(g_worker, 5000);

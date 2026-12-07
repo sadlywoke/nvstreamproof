@@ -29,6 +29,8 @@
 #include <winternl.h>
 
 #pragma comment(lib, "d3d11.lib")
+#pragma comment(lib, "user32.lib")
+#pragma comment(lib, "gdi32.lib")
 
 #include <cstddef>
 #include <cstdint>
@@ -139,6 +141,493 @@ void LogLine(const char* text) {
 #endif
 }
 
+// --- cursor: blend the pointer into the duplicated frame ---------------------
+//
+// Desktop Duplication never carries the hardware cursor. DWM keeps the pointer
+// in its own plane and the duplicated surface is the composed desktop only, so
+// a recorder built on the DXGI route writes files with no pointer at all.
+//
+// The fix lives in the capture path, not on the desktop: right after
+// AcquireNextFrame succeeds and before the engine touches the resource, the
+// cursor bitmap is blended into the frame texture at the position DXGI reports
+// for it. Nothing is drawn on screen, so there is no layered window to lag
+// behind the pointer.
+//
+// The duplicated surface is persistent: DWM only updates the regions that
+// changed, so a cursor painted into it would stay there frame after frame and
+// leave a trail. Every composite therefore restores the pixels under the
+// previous cursor before drawing the new one. The restore is per pixel and
+// conditional: a pixel is put back only while it still holds the exact value
+// the previous blend wrote, so content DWM repainted meanwhile is never
+// overwritten with stale data.
+
+constexpr int kCursorMaxSize = 256;
+
+struct CursorImage {
+    HCURSOR handle = nullptr;
+    int width = 0;
+    int height = 0;
+    int hot_x = 0;
+    int hot_y = 0;
+    DWORD built_at = 0;
+    uint32_t pixels[kCursorMaxSize * kCursorMaxSize];
+};
+
+struct CursorDraw {
+    bool valid = false;
+    ID3D11Texture2D* texture = nullptr;
+    int left = 0;
+    int top = 0;
+    int width = 0;
+    int height = 0;
+    uint32_t original[kCursorMaxSize * kCursorMaxSize];
+    uint32_t written[kCursorMaxSize * kCursorMaxSize];
+};
+
+CursorImage g_cursor = {};
+CursorDraw g_last_draw = {};
+uint32_t g_cursor_scratch[kCursorMaxSize * kCursorMaxSize] = {};
+volatile LONG g_cursor_lock = 0;
+volatile LONG g_cursor_builds = 0;
+volatile LONG g_cursor_composites = 0;
+
+int g_pointer_x = 0;
+int g_pointer_y = 0;
+bool g_pointer_valid = false;
+
+ID3D11Texture2D* g_cursor_staging = nullptr;
+ID3D11Device* g_cursor_staging_device = nullptr;
+
+bool LockCursor() {
+    for (int spin = 0; spin < 4000; ++spin) {
+        if (InterlockedCompareExchange(&g_cursor_lock, 1, 0) == 0) return true;
+        if ((spin & 63) == 0) Sleep(0);
+    }
+    return false;
+}
+
+void UnlockCursor() { InterlockedExchange(&g_cursor_lock, 0); }
+
+bool ReadBitmap32(HBITMAP bitmap, int width, int height, uint32_t* out) {
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = width;
+    bmi.bmiHeader.biHeight = -height;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    HDC screen = GetDC(nullptr);
+    if (!screen) return false;
+    HDC memory = CreateCompatibleDC(screen);
+    if (!memory) {
+        ReleaseDC(nullptr, screen);
+        return false;
+    }
+    HGDIOBJ old = SelectObject(memory, bitmap);
+    const int lines =
+        GetDIBits(memory, bitmap, 0, static_cast<UINT>(height), out, &bmi, DIB_RGB_COLORS);
+    SelectObject(memory, old);
+    DeleteDC(memory);
+    ReleaseDC(nullptr, screen);
+    return lines == height;
+}
+
+void PremultiplyPixels(uint32_t* pixels, size_t count) {
+    for (size_t i = 0; i < count; ++i) {
+        const uint32_t pixel = pixels[i];
+        const uint32_t alpha = pixel >> 24;
+        if (alpha == 255) continue;
+        if (!alpha) {
+            pixels[i] = 0;
+            continue;
+        }
+        const uint32_t b = ((pixel & 0xFF) * alpha + 127) / 255;
+        const uint32_t g = (((pixel >> 8) & 0xFF) * alpha + 127) / 255;
+        const uint32_t r = (((pixel >> 16) & 0xFF) * alpha + 127) / 255;
+        pixels[i] = (alpha << 24) | (r << 16) | (g << 8) | b;
+    }
+}
+
+bool BuildCursorImage(HCURSOR cursor) {
+    ICONINFO info{};
+    if (!GetIconInfo(cursor, &info)) return false;
+
+    BITMAP color{};
+    BITMAP mask{};
+    const bool has_color = info.hbmColor && GetObjectW(info.hbmColor, sizeof(color), &color);
+    const bool has_mask = info.hbmMask && GetObjectW(info.hbmMask, sizeof(mask), &mask);
+
+    int width = has_color ? color.bmWidth : (has_mask ? mask.bmWidth : 0);
+    int height = has_color ? color.bmHeight : (has_mask ? mask.bmHeight / 2 : 0);
+    const int hot_x = static_cast<int>(info.xHotspot);
+    const int hot_y = static_cast<int>(info.yHotspot);
+
+    bool built = false;
+    if (width > 0 && height > 0 && width <= kCursorMaxSize && height <= kCursorMaxSize) {
+        const size_t count = static_cast<size_t>(width) * height;
+        if (has_color && ReadBitmap32(info.hbmColor, width, height, g_cursor.pixels)) {
+            bool has_alpha = false;
+            for (size_t i = 0; i < count; ++i) {
+                if (g_cursor.pixels[i] >> 24) {
+                    has_alpha = true;
+                    break;
+                }
+            }
+            if (!has_alpha && has_mask &&
+                ReadBitmap32(info.hbmMask, width, height, g_cursor_scratch)) {
+                // Old-style colour cursors carry no alpha; the AND mask says
+                // which pixels are transparent (white in a 1bpp DIB).
+                for (size_t i = 0; i < count; ++i) {
+                    const uint32_t alpha = (g_cursor_scratch[i] & 0xFF) ? 0 : 255;
+                    g_cursor.pixels[i] =
+                        (g_cursor.pixels[i] & 0x00FFFFFF) | (alpha << 24);
+                }
+            }
+            PremultiplyPixels(g_cursor.pixels, count);
+            built = true;
+        } else if (!has_color && has_mask &&
+                   ReadBitmap32(info.hbmMask, width, height * 2, g_cursor_scratch)) {
+            // Monochrome cursor: the mask holds the AND half followed by the
+            // XOR half. AND=1,XOR=0 is transparent; AND=0 is an opaque pixel
+            // whose colour comes from XOR (0 black, 1 white), and AND=1,XOR=1
+            // inverts the desktop (drawn white here, the usual appearance).
+            for (int y = 0; y < height; ++y) {
+                for (int x = 0; x < width; ++x) {
+                    const bool and_on =
+                        (g_cursor_scratch[static_cast<size_t>(y) * width + x] & 0xFF) != 0;
+                    const bool xor_on =
+                        (g_cursor_scratch[static_cast<size_t>(y + height) * width + x] &
+                         0xFF) != 0;
+                    uint32_t pixel = 0;
+                    if (and_on && !xor_on) {
+                        pixel = 0;
+                    } else if (xor_on) {
+                        pixel = 0xFFFFFFFF;
+                    } else {
+                        pixel = 0xFF000000;
+                    }
+                    g_cursor.pixels[static_cast<size_t>(y) * width + x] = pixel;
+                }
+            }
+            built = true;
+        }
+    }
+
+    if (info.hbmColor) DeleteObject(info.hbmColor);
+    if (info.hbmMask) DeleteObject(info.hbmMask);
+
+    if (!built) return false;
+
+    g_cursor.handle = cursor;
+    g_cursor.width = width;
+    g_cursor.height = height;
+    g_cursor.hot_x = hot_x;
+    g_cursor.hot_y = hot_y;
+    g_cursor.built_at = GetTickCount();
+
+    const LONG build = InterlockedIncrement(&g_cursor_builds);
+    if (build <= 4) {
+        char line[160] = {};
+        std::snprintf(line, sizeof(line), "cursor shape pid=%lu %dx%d hot=%d,%d\n",
+                      GetCurrentProcessId(), width, height, hot_x, hot_y);
+        LogLine(line);
+    }
+    return true;
+}
+
+ID3D11Texture2D* CursorStaging(ID3D11Device* device, DXGI_FORMAT format) {
+    if (g_cursor_staging && g_cursor_staging_device == device) return g_cursor_staging;
+
+    if (g_cursor_staging) {
+        g_cursor_staging->Release();
+        g_cursor_staging = nullptr;
+    }
+    if (g_cursor_staging_device) {
+        g_cursor_staging_device->Release();
+        g_cursor_staging_device = nullptr;
+    }
+
+    D3D11_TEXTURE2D_DESC description{};
+    description.Width = kCursorMaxSize;
+    description.Height = kCursorMaxSize;
+    description.MipLevels = 1;
+    description.ArraySize = 1;
+    description.Format = format;
+    description.SampleDesc.Count = 1;
+    description.Usage = D3D11_USAGE_STAGING;
+    description.CPUAccessFlags = D3D11_CPU_ACCESS_READ | D3D11_CPU_ACCESS_WRITE;
+
+    ID3D11Texture2D* staging = nullptr;
+    if (FAILED(device->CreateTexture2D(&description, nullptr, &staging)) || !staging) {
+        return nullptr;
+    }
+    g_cursor_staging = staging;
+    device->AddRef();
+    g_cursor_staging_device = device;
+    return staging;
+}
+
+uint8_t BlendChannel(uint8_t destination, uint32_t source, uint32_t inverse) {
+    // The cursor pixels are premultiplied (drawn on black), so the blend is
+    // source + destination*(1-alpha), not a straight-alpha mix.
+    const uint32_t value =
+        source + (static_cast<uint32_t>(destination) * inverse + 127) / 255;
+    return static_cast<uint8_t>(value > 255 ? 255 : value);
+}
+
+void RestoreLastCursor(ID3D11Texture2D* texture, ID3D11DeviceContext* context,
+                       ID3D11Texture2D* staging) {
+    if (!g_last_draw.valid || g_last_draw.texture != texture) return;
+
+    const int left = g_last_draw.left;
+    const int top = g_last_draw.top;
+    const int width = g_last_draw.width;
+    const int height = g_last_draw.height;
+    if (width <= 0 || height <= 0) return;
+
+    D3D11_BOX source_box{};
+    source_box.left = static_cast<UINT>(left);
+    source_box.top = static_cast<UINT>(top);
+    source_box.right = static_cast<UINT>(left + width);
+    source_box.bottom = static_cast<UINT>(top + height);
+    source_box.back = 1;
+    context->CopySubresourceRegion(staging, 0, 0, 0, 0, texture, 0, &source_box);
+
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (FAILED(context->Map(staging, 0, D3D11_MAP_READ_WRITE, 0, &mapped))) return;
+
+    int restored = 0;
+    for (int y = 0; y < height; ++y) {
+        auto* row = static_cast<uint8_t*>(mapped.pData) +
+                    static_cast<size_t>(y) * mapped.RowPitch;
+        uint32_t* pixels = reinterpret_cast<uint32_t*>(row);
+        const uint32_t* written = g_last_draw.written + static_cast<size_t>(y) * width;
+        const uint32_t* original = g_last_draw.original + static_cast<size_t>(y) * width;
+        for (int x = 0; x < width; ++x) {
+            if (pixels[x] == written[x]) {
+                pixels[x] = original[x];
+                ++restored;
+            }
+        }
+    }
+    context->Unmap(staging, 0);
+
+    if (!restored) return;
+
+    D3D11_BOX destination_box{};
+    destination_box.right = static_cast<UINT>(width);
+    destination_box.bottom = static_cast<UINT>(height);
+    destination_box.back = 1;
+    context->CopySubresourceRegion(texture, 0, static_cast<UINT>(left),
+                                   static_cast<UINT>(top), 0, staging, 0,
+                                   &destination_box);
+}
+
+void CompositeCursor(IDXGIResource* resource, const DXGI_OUTDUPL_FRAME_INFO* info) {
+    if (!resource || !info) return;
+
+    // DXGI reports where the top-left corner of the pointer image goes, in
+    // output space, which is the same coordinate space as the frame. The shape
+    // hotspot is informational only and must not be subtracted here.
+    if (info->LastMouseUpdateTime.QuadPart != 0) {
+        g_pointer_x = static_cast<int>(info->PointerPosition.Position.x);
+        g_pointer_y = static_cast<int>(info->PointerPosition.Position.y);
+        g_pointer_valid = true;
+    }
+    int origin_x = g_pointer_x;
+    int origin_y = g_pointer_y;
+    bool have_origin = g_pointer_valid;
+
+    if (!LockCursor()) return;
+
+    ID3D11Texture2D* texture = nullptr;
+    if (FAILED(resource->QueryInterface(__uuidof(ID3D11Texture2D),
+                                        reinterpret_cast<void**>(&texture))) ||
+        !texture) {
+        UnlockCursor();
+        return;
+    }
+
+    D3D11_TEXTURE2D_DESC frame{};
+    texture->GetDesc(&frame);
+
+    ID3D11Device* device = nullptr;
+    texture->GetDevice(&device);
+    ID3D11Texture2D* staging = nullptr;
+    if (device && frame.Format == DXGI_FORMAT_B8G8R8A8_UNORM &&
+        frame.Usage == D3D11_USAGE_DEFAULT) {
+        staging = CursorStaging(device, frame.Format);
+    }
+    if (staging) staging->AddRef();
+    if (device) device->Release();
+
+    if (!staging) {
+        texture->Release();
+        UnlockCursor();
+        return;
+    }
+
+    ID3D11DeviceContext* context = nullptr;
+    staging->GetDevice(&device);
+    if (device) device->GetImmediateContext(&context);
+
+    // Undo the previous cursor first, even if the pointer is hidden now: a
+    // cursor left in the persistent DDA surface would otherwise stay there.
+    if (context) RestoreLastCursor(texture, context, staging);
+    g_last_draw.valid = false;
+
+    CURSORINFO cursor_info{};
+    cursor_info.cbSize = sizeof(cursor_info);
+    const bool cursor_visible =
+        GetCursorInfo(&cursor_info) && (cursor_info.flags & CURSOR_SHOWING) &&
+        cursor_info.hCursor;
+
+    if (context && cursor_visible) {
+        // Animated cursors keep the same handle, so the shape is refreshed on
+        // a timer as well as on a handle change.
+        const DWORD now = GetTickCount();
+        const bool stale = !g_cursor.handle || (now - g_cursor.built_at) > 50;
+        bool built = true;
+        if (cursor_info.hCursor != g_cursor.handle || stale) {
+            built = BuildCursorImage(cursor_info.hCursor);
+        }
+
+        if (built && !have_origin) {
+            // Before DXGI has sent its first pointer update (a still mouse at
+            // the moment the duplication starts), fall back to the screen
+            // cursor. GetCursorPos returns the hotspot, so the image origin is
+            // the hotspot minus the shape offset. Exact on a single output and
+            // corrected by the first DXGI update everywhere else.
+            POINT position{};
+            if (GetCursorPos(&position)) {
+                origin_x = position.x - g_cursor.hot_x;
+                origin_y = position.y - g_cursor.hot_y;
+                have_origin = true;
+            }
+        }
+
+        if (built && have_origin) {
+            const int width = static_cast<int>(frame.Width);
+            const int height = static_cast<int>(frame.Height);
+            int left = origin_x;
+            int top = origin_y;
+            int right = left + g_cursor.width;
+            int bottom = top + g_cursor.height;
+            if (right > width) right = width;
+            if (bottom > height) bottom = height;
+            if (left < 0) left = 0;
+            if (top < 0) top = 0;
+
+            const int draw_width = right - left;
+            const int draw_height = bottom - top;
+            if (draw_width > 0 && draw_height > 0) {
+                const int source_x = left - origin_x;
+                const int source_y = top - origin_y;
+
+                const LONG draw = InterlockedIncrement(&g_cursor_composites);
+                if (draw <= 6) {
+                    char line[192] = {};
+                    std::snprintf(line, sizeof(line),
+                                  "cursor blend pid=%lu at=%d,%d size=%dx%d hot=%d,%d "
+                                  "cursor=%dx%d\n",
+                                  GetCurrentProcessId(), left, top, draw_width, draw_height,
+                                  g_cursor.hot_x, g_cursor.hot_y, g_cursor.width,
+                                  g_cursor.height);
+                    LogLine(line);
+                }
+
+                D3D11_BOX source_box{};
+                source_box.left = static_cast<UINT>(source_x);
+                source_box.top = static_cast<UINT>(source_y);
+                source_box.right = static_cast<UINT>(source_x + draw_width);
+                source_box.bottom = static_cast<UINT>(source_y + draw_height);
+                source_box.back = 1;
+                context->CopySubresourceRegion(staging, 0, 0, 0, 0, texture, 0,
+                                               &source_box);
+
+                D3D11_MAPPED_SUBRESOURCE mapped{};
+                if (SUCCEEDED(context->Map(staging, 0, D3D11_MAP_READ_WRITE, 0,
+                                           &mapped))) {
+                    for (int y = 0; y < draw_height; ++y) {
+                        auto* row = static_cast<uint8_t*>(mapped.pData) +
+                                    static_cast<size_t>(y) * mapped.RowPitch;
+                        const size_t offset = static_cast<size_t>(y) * draw_width;
+                        std::memcpy(g_last_draw.original + offset, row,
+                                    static_cast<size_t>(draw_width) * 4);
+                        const uint32_t* source =
+                            g_cursor.pixels +
+                            static_cast<size_t>(source_y + y) * g_cursor.width + source_x;
+                        for (int x = 0; x < draw_width; ++x) {
+                            const uint32_t pixel = source[x];
+                            const uint32_t alpha = pixel >> 24;
+                            if (!alpha) continue;
+                            uint8_t* target = row + x * 4;
+                            if (alpha == 255) {
+                                target[0] = static_cast<uint8_t>(pixel);
+                                target[1] = static_cast<uint8_t>(pixel >> 8);
+                                target[2] = static_cast<uint8_t>(pixel >> 16);
+                            } else {
+                                const uint32_t inverse = 255 - alpha;
+                                target[0] =
+                                    BlendChannel(target[0], pixel & 0xFF, inverse);
+                                target[1] =
+                                    BlendChannel(target[1], (pixel >> 8) & 0xFF, inverse);
+                                target[2] =
+                                    BlendChannel(target[2], (pixel >> 16) & 0xFF, inverse);
+                            }
+                        }
+                        std::memcpy(g_last_draw.written + offset, row,
+                                    static_cast<size_t>(draw_width) * 4);
+                    }
+                    context->Unmap(staging, 0);
+
+                    D3D11_BOX destination_box{};
+                    destination_box.right = static_cast<UINT>(draw_width);
+                    destination_box.bottom = static_cast<UINT>(draw_height);
+                    destination_box.back = 1;
+                    context->CopySubresourceRegion(texture, 0, static_cast<UINT>(left),
+                                                   static_cast<UINT>(top), 0, staging, 0,
+                                                   &destination_box);
+
+                    g_last_draw.texture = texture;
+                    g_last_draw.left = left;
+                    g_last_draw.top = top;
+                    g_last_draw.width = draw_width;
+                    g_last_draw.height = draw_height;
+                    g_last_draw.valid = true;
+                }
+            }
+        }
+    }
+
+    if (context) context->Release();
+    if (device) device->Release();
+    staging->Release();
+    texture->Release();
+    UnlockCursor();
+}
+
+void ReleaseCursorCache() {
+    if (!LockCursor()) return;
+    if (g_cursor_staging) {
+        g_cursor_staging->Release();
+        g_cursor_staging = nullptr;
+    }
+    if (g_cursor_staging_device) {
+        g_cursor_staging_device->Release();
+        g_cursor_staging_device = nullptr;
+    }
+    g_cursor.handle = nullptr;
+    g_cursor.width = 0;
+    g_cursor.height = 0;
+    g_cursor.built_at = 0;
+    g_pointer_valid = false;
+    g_last_draw.valid = false;
+    g_last_draw.texture = nullptr;
+    UnlockCursor();
+}
+
 HRESULT STDMETHODCALLTYPE HookAcquireNextFrame(void* self, UINT timeout,
                                                DXGI_OUTDUPL_FRAME_INFO* info,
                                                IDXGIResource** resource) {
@@ -151,6 +640,9 @@ HRESULT STDMETHODCALLTYPE HookAcquireNextFrame(void* self, UINT timeout,
     if (SUCCEEDED(hr) && info && info->ProtectedContentMaskedOut) {
         info->ProtectedContentMaskedOut = FALSE;
         InterlockedIncrement(&g_acquire_cleared);
+    }
+    if (SUCCEEDED(hr) && resource && *resource) {
+        CompositeCursor(*resource, info);
     }
     return hr;
 }
@@ -1402,6 +1894,7 @@ void UninstallHooks() {
 
     UninstallNvencHooks();
     UninstallCaptureProviderHook();
+    ReleaseCursorCache();
 }
 
 }  // namespace
@@ -1414,7 +1907,12 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
         InstallHooks();
         break;
     case DLL_PROCESS_DETACH:
-        UninstallHooks();
+        // Detach runs with the loader lock held, and the watch thread itself
+        // calls loader APIs (GetModuleHandleW), so joining it here can
+        // deadlock the unload. Only wake it; the supported path is manual
+        // mapping, where NvspHookUninstall runs on a normal thread and does
+        // the full teardown before Unmap.
+        if (g_stop) SetEvent(g_stop);
         break;
     default:
         break;
@@ -1445,6 +1943,10 @@ extern "C" __declspec(dllexport) unsigned long long NvspHookAcquireCleared() {
 
 extern "C" __declspec(dllexport) unsigned long long NvspHookNvFbcCreates() {
     return static_cast<unsigned long long>(InterlockedCompareExchange(&g_nvfbc_creates, 0, 0));
+}
+
+extern "C" __declspec(dllexport) unsigned long long NvspHookCursorDraws() {
+    return static_cast<unsigned long long>(InterlockedCompareExchange(&g_cursor_composites, 0, 0));
 }
 
 extern "C" __declspec(dllexport) int NvspHookInstall() {

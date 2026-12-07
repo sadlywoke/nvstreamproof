@@ -337,10 +337,11 @@ not want to compile anything:
 Tray: double-click toggles, right-click gives Re-sync now / Open config / Exit.
 Config is portable and lives next to the exe; F2 persists `mode` there. The
 internal modules are embedded in the exe as resources, so the client is one file
-too. The client also keeps a click-through cursor companion on top of the
-pointer: desktop duplication never records the hardware cursor, so the companion
-redraws it for the recording. It follows the system cursor (colour or
-monochrome) whether the target window is focused or not.
+too. Cursor: desktop duplication never records the hardware cursor, so the
+capture hook blends the current pointer bitmap straight into the duplicated
+frame before the encoder reads it. Nothing is drawn on screen — no companion
+window, no trail, no flicker — and the pointer stays visible whether the target
+window is focused or not.
 
 Logs (client only, not the library): `%ProgramData%\nvsp\nvsp.log`,
 `caphook.log`, `payload.log`.
@@ -424,9 +425,9 @@ src\generator\main.cpp             header generator (mapper + image → header)
 src\generator\nvsp-embed.vcxproj
 
 src\client\main.cpp                standalone client (tray, F2, sync)
-src\client\cursor_overlay.hpp      cursor companion for recordings
 
-hook\caphook.cpp                   capture hook (DXGI provider + frame flag)
+hook\caphook.cpp                   capture hook (DXGI provider, frame flag,
+                                   cursor compositing)
 payload\streamproof.cpp            window-affinity logic
 payload\dllmain.cpp                payload entry point
 ```
