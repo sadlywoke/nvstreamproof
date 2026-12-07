@@ -237,6 +237,11 @@ private:
                          SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
             visible_ = true;
         }
+
+        // A host that runs the payload in its own process marks every visible
+        // top-level window, this one included. The companion exists to stay in
+        // the recording, so it keeps its own affinity clear.
+        SetWindowDisplayAffinity(window_, WDA_NONE);
     }
 
     HINSTANCE instance_ = nullptr;
