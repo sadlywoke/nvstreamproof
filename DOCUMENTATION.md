@@ -281,22 +281,10 @@ left alone: a WGC capture keeps whatever Windows tells it.
 
 ### the cursor
 
-Desktop Duplication never carries the hardware cursor, so the capture hook
-blends the pointer into the duplicated frame before the encoder reads it.
-Nothing is drawn on screen: no companion window, no trail, no flicker. The
-pointer stays visible whether the target window is focused or not.
-
-Two details make it exact:
-
-- **The shape comes from DXGI.** `GetFramePointerShape` returns the very bitmap
-  DWM would draw on that output — animation frames, DPI scaling and custom
-  themes included. `GetCursorInfo` is only a fallback, because a capture
-  process is not the interactive desktop and can see a different cursor there.
-- **The restore uses DWM's dirty rectangles.** The duplicated surface is
-  persistent, so the previous cursor has to be painted out before the next one
-  goes in. Pixels inside a dirty or moved rectangle are fresh desktop content
-  and are left alone; only untouched pixels, still holding the exact value the
-  previous blend wrote, are restored.
+The hook does not draw the pointer. The capture engine composites the real
+hardware cursor itself, from the pointer the output actually reports, so the
+recording shows exactly what the screen shows — no second bitmap, no
+re-rendering, nothing to keep in sync.
 
 Diagnostics from the injected image go to `%ProgramData%\nvsp\caphook.log` and
 `%ProgramData%\nvsp\payload.log`.
@@ -407,7 +395,7 @@ src\generator\main.cpp             header generator (mapper + image → header)
 src\generator\nvsp-embed.vcxproj
 
 hook\caphook.cpp                   capture hook (DXGI provider, frame flag,
-                                   cursor compositing)
+                                   frame flag)
 payload\streamproof.cpp            window-affinity logic
 payload\dllmain.cpp                payload entry point
 ```
