@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <!-- Link-time code generation lets the linker order functions differently
+       between runs, which changes nvsp.dll byte-for-byte and therefore the
+       header that embeds it. Release is optimized without LTCG so the same
+       sources produce the same image on every rebuild. -->
+  <PropertyGroup Condition="'$(Configuration)'=='Release'">
+    <WholeProgramOptimization>false</WholeProgramOptimization>
+  </PropertyGroup>
+</Project>

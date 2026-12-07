@@ -1,4 +1,4 @@
-# NVSP
+# Nvidia streamproof
 
 **Streamproof capture exclusion for Windows x64 — one header, zero runtime files.**
 
@@ -406,10 +406,10 @@ dist\nvsp\nvsp.exe                standalone release
 ```
 
 `build.cmd` compiles the solution, then runs the generator, so the header always
-matches the DLL that was just built. Rebuilding on the same machine with
-unchanged sources produces the same header; a different toolchain or checkout
-path can produce a different image, and the header follows it. The generated
-header is committed; rebuild and commit it whenever the DLL sources change.
+matches the DLL that was just built. Release links reproducibly: the same
+sources and toolchain produce the same image, so a rebuild does not change the
+header. The generated header is committed; rebuild and commit it whenever the
+DLL sources change.
 
 ---
 
