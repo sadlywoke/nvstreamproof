@@ -679,10 +679,10 @@ void CompositeCursor(IDXGIOutputDuplication* duplication, IDXGIResource* resourc
                 }
 
                 D3D11_BOX source_box{};
-                source_box.left = static_cast<UINT>(source_x);
-                source_box.top = static_cast<UINT>(source_y);
-                source_box.right = static_cast<UINT>(source_x + draw_width);
-                source_box.bottom = static_cast<UINT>(source_y + draw_height);
+                source_box.left = static_cast<UINT>(left);
+                source_box.top = static_cast<UINT>(top);
+                source_box.right = static_cast<UINT>(left + draw_width);
+                source_box.bottom = static_cast<UINT>(top + draw_height);
                 source_box.back = 1;
                 context->CopySubresourceRegion(staging, 0, 0, 0, 0, texture, 0,
                                                &source_box);
