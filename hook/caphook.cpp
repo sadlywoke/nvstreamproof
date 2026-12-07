@@ -194,6 +194,15 @@ volatile LONG g_cursor_composites = 0;
 int g_pointer_x = 0;
 int g_pointer_y = 0;
 bool g_pointer_valid = false;
+bool g_pointer_visible = false;
+
+// DXGI hands out the pointer itself: the shape buffer is exactly what DWM would
+// draw on this output, animation frames, DPI scaling and custom themes included.
+// GetCursorInfo stays as a fallback only, because a capture process is not the
+// interactive desktop and can see a different cursor there.
+uint8_t g_shape_bytes[kCursorMaxSize * kCursorMaxSize * 4] = {};
+DXGI_OUTDUPL_POINTER_SHAPE_INFO g_shape = {};
+bool g_shape_valid = false;
 
 ID3D11Texture2D* g_cursor_staging = nullptr;
 ID3D11Device* g_cursor_staging_device = nullptr;
@@ -336,6 +345,71 @@ bool BuildCursorImage(HCURSOR cursor) {
     return true;
 }
 
+// Rebuild g_cursor.pixels from the DXGI pointer shape, packed at the shape
+// width. Colour shapes are premultiplied by the driver only sometimes, so the
+// buffer is inspected instead of assumed.
+bool BuildCursorFromShape(const DXGI_OUTDUPL_POINTER_SHAPE_INFO& shape, const uint8_t* data) {
+    int width = static_cast<int>(shape.Width);
+    int height = static_cast<int>(shape.Height);
+    if (shape.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME) height /= 2;
+    if (width <= 0 || height <= 0 || width > kCursorMaxSize || height > kCursorMaxSize)
+        return false;
+    if (!data) return false;
+
+    if (shape.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR ||
+        shape.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR) {
+        bool premultiplied = true;
+        for (int y = 0; y < height && premultiplied; ++y) {
+            const uint32_t* row =
+                reinterpret_cast<const uint32_t*>(data + static_cast<size_t>(y) * shape.Pitch);
+            for (int x = 0; x < width; ++x) {
+                const uint32_t pixel = row[x];
+                const uint32_t alpha = pixel >> 24;
+                if (alpha && alpha < 255 &&
+                    ((pixel & 0xFFu) > alpha || ((pixel >> 8) & 0xFFu) > alpha ||
+                     ((pixel >> 16) & 0xFFu) > alpha)) {
+                    premultiplied = false;
+                    break;
+                }
+            }
+        }
+        for (int y = 0; y < height; ++y) {
+            const uint32_t* row =
+                reinterpret_cast<const uint32_t*>(data + static_cast<size_t>(y) * shape.Pitch);
+            std::memcpy(g_cursor.pixels + static_cast<size_t>(y) * width, row,
+                        static_cast<size_t>(width) * 4);
+        }
+        if (!premultiplied)
+            PremultiplyPixels(g_cursor.pixels, static_cast<size_t>(width) * height);
+    } else {
+        // Monochrome: the AND mask comes first, the XOR mask after it. AND=1,
+        // XOR=0 is transparent; AND=0 with XOR=0 is black; XOR=1 is white.
+        for (int y = 0; y < height; ++y) {
+            const uint8_t* and_row = data + static_cast<size_t>(y) * shape.Pitch;
+            const uint8_t* xor_row = data + static_cast<size_t>(y + height) * shape.Pitch;
+            for (int x = 0; x < width; ++x) {
+                const uint8_t bit = static_cast<uint8_t>(0x80u >> (x & 7));
+                const bool and_on = (and_row[x >> 3] & bit) != 0;
+                const bool xor_on = (xor_row[x >> 3] & bit) != 0;
+                uint32_t pixel = 0xFF000000u;
+                if (and_on && !xor_on) {
+                    pixel = 0;
+                } else if (xor_on) {
+                    pixel = 0xFFFFFFFFu;
+                }
+                g_cursor.pixels[static_cast<size_t>(y) * width + x] = pixel;
+            }
+        }
+    }
+
+    g_cursor.width = width;
+    g_cursor.height = height;
+    g_cursor.hot_x = static_cast<int>(shape.HotSpot.x);
+    g_cursor.hot_y = static_cast<int>(shape.HotSpot.y);
+    g_cursor.built_at = GetTickCount();
+    return true;
+}
+
 ID3D11Texture2D* CursorStaging(ID3D11Device* device, DXGI_FORMAT format) {
     if (g_cursor_staging && g_cursor_staging_device == device) return g_cursor_staging;
 
@@ -376,8 +450,18 @@ uint8_t BlendChannel(uint8_t destination, uint32_t source, uint32_t inverse) {
     return static_cast<uint8_t>(value > 255 ? 255 : value);
 }
 
+bool InsideDirty(const RECT* rects, int count, int x, int y) {
+    for (int i = 0; i < count; ++i) {
+        if (x >= rects[i].left && x < rects[i].right && y >= rects[i].top &&
+            y < rects[i].bottom)
+            return true;
+    }
+    return false;
+}
+
 void RestoreLastCursor(ID3D11Texture2D* texture, ID3D11DeviceContext* context,
-                       ID3D11Texture2D* staging) {
+                       ID3D11Texture2D* staging, const RECT* dirty, int dirty_count,
+                       bool dirty_known) {
     if (!g_last_draw.valid || g_last_draw.texture != texture) return;
 
     const int left = g_last_draw.left;
@@ -405,6 +489,10 @@ void RestoreLastCursor(ID3D11Texture2D* texture, ID3D11DeviceContext* context,
         const uint32_t* written = g_last_draw.written + static_cast<size_t>(y) * width;
         const uint32_t* original = g_last_draw.original + static_cast<size_t>(y) * width;
         for (int x = 0; x < width; ++x) {
+            // A pixel DWM repainted belongs to DWM: the desktop moved on and
+            // the old cursor value is gone. Only untouched pixels are ours to
+            // put back, and only while they still hold what the blend wrote.
+            if (dirty_known && InsideDirty(dirty, dirty_count, left + x, top + y)) continue;
             if (pixels[x] == written[x]) {
                 pixels[x] = original[x];
                 ++restored;
@@ -424,7 +512,8 @@ void RestoreLastCursor(ID3D11Texture2D* texture, ID3D11DeviceContext* context,
                                    &destination_box);
 }
 
-void CompositeCursor(IDXGIResource* resource, const DXGI_OUTDUPL_FRAME_INFO* info) {
+void CompositeCursor(IDXGIOutputDuplication* duplication, IDXGIResource* resource,
+                     const DXGI_OUTDUPL_FRAME_INFO* info) {
     if (!resource || !info) return;
 
     // DXGI reports where the top-left corner of the pointer image goes, in
@@ -433,11 +522,56 @@ void CompositeCursor(IDXGIResource* resource, const DXGI_OUTDUPL_FRAME_INFO* inf
     if (info->LastMouseUpdateTime.QuadPart != 0) {
         g_pointer_x = static_cast<int>(info->PointerPosition.Position.x);
         g_pointer_y = static_cast<int>(info->PointerPosition.Position.y);
+        g_pointer_visible = info->PointerPosition.Visible != 0;
         g_pointer_valid = true;
     }
     int origin_x = g_pointer_x;
     int origin_y = g_pointer_y;
     bool have_origin = g_pointer_valid;
+
+    // Pull the pointer shape straight from DXGI whenever the frame carries one.
+    // This is the bitmap the output actually shows, so the recording can never
+    // disagree with the screen about which cursor is in use.
+    if (duplication && info->PointerShapeBufferSize &&
+        info->PointerShapeBufferSize <= sizeof(g_shape_bytes)) {
+        UINT needed = 0;
+        DXGI_OUTDUPL_POINTER_SHAPE_INFO shape{};
+        if (SUCCEEDED(duplication->GetFramePointerShape(
+                info->PointerShapeBufferSize, g_shape_bytes, &needed, &shape))) {
+            g_shape = shape;
+            g_shape_valid = true;
+        }
+    }
+
+    // DWM's own map of what it repainted on this frame. A pixel inside one of
+    // these rectangles is fresh desktop content and must never be handed back
+    // the saved background; only untouched pixels still hold the cursor.
+    RECT dirty[128] = {};
+    int dirty_count = 0;
+    bool dirty_known = duplication != nullptr;
+    if (duplication) {
+        if (!info->TotalMetadataBufferSize) {
+            // No dirty and no moved rectangles: the desktop did not change, so
+            // every pixel under the old cursor is still the blend's.
+            dirty_count = 0;
+        } else {
+            DXGI_OUTDUPL_MOVE_RECT moves[2] = {};
+            UINT move_needed = 0;
+            if (!SUCCEEDED(duplication->GetFrameMoveRects(sizeof(moves), moves, &move_needed)) ||
+                move_needed) {
+                // Moved regions carry new content too; treat the frame as
+                // fully repainted rather than reason about the sources.
+                dirty_known = false;
+            } else {
+                UINT needed = 0;
+                if (FAILED(duplication->GetFrameDirtyRects(sizeof(dirty), dirty, &needed))) {
+                    dirty_known = false;
+                } else {
+                    dirty_count = static_cast<int>(needed / sizeof(RECT));
+                }
+            }
+        }
+    }
 
     if (!LockCursor()) return;
 
@@ -474,23 +608,30 @@ void CompositeCursor(IDXGIResource* resource, const DXGI_OUTDUPL_FRAME_INFO* inf
 
     // Undo the previous cursor first, even if the pointer is hidden now: a
     // cursor left in the persistent DDA surface would otherwise stay there.
-    if (context) RestoreLastCursor(texture, context, staging);
+    if (context) RestoreLastCursor(texture, context, staging, dirty, dirty_count, dirty_known);
     g_last_draw.valid = false;
 
     CURSORINFO cursor_info{};
     cursor_info.cbSize = sizeof(cursor_info);
-    const bool cursor_visible =
+    const bool icon_visible =
         GetCursorInfo(&cursor_info) && (cursor_info.flags & CURSOR_SHOWING) &&
         cursor_info.hCursor;
+    const bool cursor_visible = g_pointer_valid ? g_pointer_visible : icon_visible;
 
     if (context && cursor_visible) {
-        // Animated cursors keep the same handle, so the shape is refreshed on
-        // a timer as well as on a handle change.
-        const DWORD now = GetTickCount();
-        const bool stale = !g_cursor.handle || (now - g_cursor.built_at) > 50;
-        bool built = true;
-        if (cursor_info.hCursor != g_cursor.handle || stale) {
-            built = BuildCursorImage(cursor_info.hCursor);
+        bool built = false;
+        if (g_shape_valid) {
+            built = BuildCursorFromShape(g_shape, g_shape_bytes);
+        } else if (icon_visible) {
+            // No shape buffer on this frame (old driver, or the first frame
+            // after duplication starts): fall back to the queryable cursor.
+            const bool stale =
+                !g_cursor.handle || (GetTickCount() - g_cursor.built_at) > 50;
+            if (cursor_info.hCursor == g_cursor.handle && !stale && g_cursor.width > 0) {
+                built = true;
+            } else {
+                built = BuildCursorImage(cursor_info.hCursor);
+            }
         }
 
         if (built && !have_origin) {
@@ -623,6 +764,8 @@ void ReleaseCursorCache() {
     g_cursor.height = 0;
     g_cursor.built_at = 0;
     g_pointer_valid = false;
+    g_pointer_visible = false;
+    g_shape_valid = false;
     g_last_draw.valid = false;
     g_last_draw.texture = nullptr;
     UnlockCursor();
@@ -642,7 +785,7 @@ HRESULT STDMETHODCALLTYPE HookAcquireNextFrame(void* self, UINT timeout,
         InterlockedIncrement(&g_acquire_cleared);
     }
     if (SUCCEEDED(hr) && resource && *resource) {
-        CompositeCursor(*resource, info);
+        CompositeCursor(reinterpret_cast<IDXGIOutputDuplication*>(self), *resource, info);
     }
     return hr;
 }
