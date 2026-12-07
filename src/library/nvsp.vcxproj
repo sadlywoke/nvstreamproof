@@ -53,7 +53,7 @@
 
   <ItemDefinitionGroup>
     <ClCompile>
-      <PreprocessorDefinitions>NVSP_LIBRARY_BUILD;NVSP_NO_DLLMAIN;NVSP_SILENT;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>NVSP_LIBRARY_BUILD;NVSP_NO_DLLMAIN;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <AdditionalIncludeDirectories>$(RepoRoot)payload;$(RepoRoot)hook;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ClCompile>
     <Link>

@@ -190,6 +190,8 @@ uint32_t g_cursor_scratch[kCursorMaxSize * kCursorMaxSize] = {};
 volatile LONG g_cursor_lock = 0;
 volatile LONG g_cursor_builds = 0;
 volatile LONG g_cursor_composites = 0;
+volatile LONG g_shape_builds = 0;
+volatile LONG g_icon_fallbacks = 0;
 
 int g_pointer_x = 0;
 int g_pointer_y = 0;
@@ -338,8 +340,11 @@ bool BuildCursorImage(HCURSOR cursor) {
     const LONG build = InterlockedIncrement(&g_cursor_builds);
     if (build <= 4) {
         char line[160] = {};
-        std::snprintf(line, sizeof(line), "cursor shape pid=%lu %dx%d hot=%d,%d\n",
-                      GetCurrentProcessId(), width, height, hot_x, hot_y);
+        std::snprintf(line,
+                      sizeof(line),
+                      "cursor shape via=icon pid=%lu %dx%d hot=%d,%d\n",
+                      GetCurrentProcessId(), width, height, hot_x,
+                      hot_y);
         LogLine(line);
     }
     return true;
@@ -407,6 +412,14 @@ bool BuildCursorFromShape(const DXGI_OUTDUPL_POINTER_SHAPE_INFO& shape, const ui
     g_cursor.hot_x = static_cast<int>(shape.HotSpot.x);
     g_cursor.hot_y = static_cast<int>(shape.HotSpot.y);
     g_cursor.built_at = GetTickCount();
+
+    if (InterlockedIncrement(&g_shape_builds) <= 3) {
+        char line[160] = {};
+        std::snprintf(line, sizeof(line), "cursor shape via=dxgi pid=%lu %dx%d type=%lu hot=%d,%d\n",
+                      GetCurrentProcessId(), width, height, static_cast<unsigned long>(shape.Type),
+                      g_cursor.hot_x, g_cursor.hot_y);
+        LogLine(line);
+    }
     return true;
 }
 
@@ -531,15 +544,22 @@ void CompositeCursor(IDXGIOutputDuplication* duplication, IDXGIResource* resourc
 
     // Pull the pointer shape straight from DXGI whenever the frame carries one.
     // This is the bitmap the output actually shows, so the recording can never
-    // disagree with the screen about which cursor is in use.
-    if (duplication && info->PointerShapeBufferSize &&
-        info->PointerShapeBufferSize <= sizeof(g_shape_bytes)) {
-        UINT needed = 0;
-        DXGI_OUTDUPL_POINTER_SHAPE_INFO shape{};
-        if (SUCCEEDED(duplication->GetFramePointerShape(
-                info->PointerShapeBufferSize, g_shape_bytes, &needed, &shape))) {
-            g_shape = shape;
-            g_shape_valid = true;
+    // disagree with the screen about which cursor is in use. A frame only
+    // carries the shape when it changed, and the consumer may have taken that
+    // frame already, so when the size is zero the shape is asked for again with
+    // our own buffer: the override is what makes the shape available at all in
+    // a process that only sees a slice of the capture loop.
+    if (duplication) {
+        UINT wanted = info->PointerShapeBufferSize;
+        if (!wanted) wanted = static_cast<UINT>(sizeof(g_shape_bytes));
+        if (wanted && wanted <= sizeof(g_shape_bytes)) {
+            UINT needed = 0;
+            DXGI_OUTDUPL_POINTER_SHAPE_INFO shape{};
+            if (SUCCEEDED(duplication->GetFramePointerShape(wanted, g_shape_bytes, &needed,
+                                                            &shape))) {
+                g_shape = shape;
+                g_shape_valid = true;
+            }
         }
     }
 
@@ -622,11 +642,12 @@ void CompositeCursor(IDXGIOutputDuplication* duplication, IDXGIResource* resourc
         bool built = false;
         if (g_shape_valid) {
             built = BuildCursorFromShape(g_shape, g_shape_bytes);
-        } else if (icon_visible) {
-            // No shape buffer on this frame (old driver, or the first frame
-            // after duplication starts): fall back to the queryable cursor.
-            const bool stale =
-                !g_cursor.handle || (GetTickCount() - g_cursor.built_at) > 50;
+        } else if (icon_visible && InterlockedIncrement(&g_icon_fallbacks) > 120) {
+            // No DXGI shape after about two seconds of frames. Only then trust
+            // the cursor this process can query: inside a capture process that
+            // cursor is not necessarily the one the desktop shows, and drawing
+            // the wrong bitmap is worse than drawing nothing for a moment.
+            const bool stale = !g_cursor.handle || (GetTickCount() - g_cursor.built_at) > 50;
             if (cursor_info.hCursor == g_cursor.handle && !stale && g_cursor.width > 0) {
                 built = true;
             } else {
